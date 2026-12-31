@@ -1,6 +1,10 @@
-# Plaintext PostgreSQL for a server bound to the local machine.
+# PostgreSQL on a direct TCP connection, with optional pinned TLS.
+import Std.Clock.{Clock}
 import Std.Bytes.{Bytes}
+import Std.Random.{Random}
 import Std.Task.{Task, Tasks}
+import PgClient.{Client, Login, PgError}
+import PgClient.Tls
 import PgClient.Transport.{Channel, TransportError}
 import Tcp
 import Tcp.{Connection, ConnectionClosed, ConnectionRefused, SystemTcp, TcpFailure, TcpStream}
@@ -47,6 +51,36 @@ pub fn local[A, E, R](port: Int, body: fn() -> A fails E uses { Channel, R }) ->
     }
     with Socket(conn:) { body() }
   }
+}
+
+## Direct PostgreSQL connection with experimental TLS 1.3 implemented in Emela.
+## Pass one trusted RSA server certificate in PEM format, not a CA bundle.
+## The DNS name must match the leaf SAN exactly. Use PgClient.session inside body.
+pub fn tls[A, E, R](
+  host: String,
+  port: Int,
+  pem: String,
+  body: fn() -> A fails E uses { Channel, R },
+) -> A fails TransportError | E uses { Async, Io, ProcessHost, Clock, R } {
+  with SystemTcp() {
+    conn = Tcp.connect(host, port) escape {
+      TcpFailure(message:) -> fail TransportError(message:)
+      _                    -> fail TransportError(message: "cannot connect to #{host}:#{port}")
+    }
+    with Socket(conn:) { Tls.upgrade(host, pem, body) }
+  }
+}
+
+## Authenticate and run SQL over one direct, certificate-pinned connection.
+## The callback is reached only after both TLS and PostgreSQL login succeed.
+pub fn connect[A, E, R](
+  host: String,
+  port: Int,
+  pem: String,
+  login: Login,
+  body: fn() -> A fails E uses { Client, R },
+) -> A fails TransportError | PgError | E uses { Async, Io, ProcessHost, Clock, Random, R } {
+  tls(host, port, pem, || PgClient.session(login, body))
 }
 
 @test

@@ -1,0 +1,265 @@
+# IETF ChaCha20-Poly1305 (RFC 8439, section 2.8). Int addition wraps at 32 bits.
+import Std.Array.{Array}
+import Std.Bytes.{Bytes}
+import Hash
+import Hash.Word
+
+## Encrypt one record and append its 16-byte tag. Each 32-byte key requires
+## a unique 12-byte nonce per record. None indicates invalid lengths.
+pub fn seal(key: Bytes, nonce: Bytes, aad: Bytes, plain: Bytes) -> Option[Bytes] {
+  if key.size() != 32 || nonce.size() != 12 || plain.size() > 2147483631 {
+    None
+  } else {
+    cipher = crypt(key, nonce, plain)
+    Some(cipher.append(authenticate(key, nonce, aad, cipher)))
+  }
+}
+
+## Verify the complete tag before decrypting. Invalid lengths and
+## authentication failures both return None.
+pub fn open(key: Bytes, nonce: Bytes, aad: Bytes, sealed: Bytes) -> Option[Bytes] {
+  if key.size() != 32 || nonce.size() != 12 || sealed.size() < 16 {
+    None
+  } else {
+    n = sealed.size() - 16
+    cipher = sealed.slice(0, n)
+    tag = sealed.slice(n, sealed.size())
+    if Hash.constant_time_equal(authenticate(key, nonce, aad, cipher), tag) {
+      Some(crypt(key, nonce, cipher))
+    } else {
+      None
+    }
+  }
+}
+
+# The same four indices are read and replaced in each quarter round.
+fn quarter(state: Array[Int], i: Int, j: Int, k: Int, l: Int) -> Array[Int] {
+  a = state.get(i).or(0)
+  b = state.get(j).or(0)
+  c = state.get(k).or(0)
+  d = state.get(l).or(0)
+  a1 = a + b
+  d1 = Word.rotate_left(Int.bit_xor(d, a1), 16)
+  c1 = c + d1
+  b1 = Word.rotate_left(Int.bit_xor(b, c1), 12)
+  a2 = a1 + b1
+  d2 = Word.rotate_left(Int.bit_xor(d1, a2), 8)
+  c2 = c1 + d2
+  b2 = Word.rotate_left(Int.bit_xor(b1, c2), 7)
+  state.set(i, a2).set(j, b2).set(k, c2).set(l, d2)
+}
+
+fn block(key: Bytes, nonce: Bytes, counter: Int) -> Bytes {
+  initial = Array.from_list(
+    [
+      0x61707865,
+      0x3320646e,
+      0x79622d32,
+      0x6b206574,
+      Word.little_endian(key, 0),
+      Word.little_endian(key, 4),
+      Word.little_endian(key, 8),
+      Word.little_endian(key, 12),
+      Word.little_endian(key, 16),
+      Word.little_endian(key, 20),
+      Word.little_endian(key, 24),
+      Word.little_endian(key, 28),
+      counter,
+      Word.little_endian(nonce, 0),
+      Word.little_endian(nonce, 4),
+      Word.little_endian(nonce, 8),
+    ],
+  )
+  mixed = loop rounds(left: 10, state: initial) {
+    if left == 0 {
+      state
+    } else {
+      next = state
+        |> quarter(0, 4, 8, 12)
+        |> quarter(1, 5, 9, 13)
+        |> quarter(2, 6, 10, 14)
+        |> quarter(3, 7, 11, 15)
+        |> quarter(0, 5, 10, 15)
+        |> quarter(1, 6, 11, 12)
+        |> quarter(2, 7, 8, 13)
+        |> quarter(3, 4, 9, 14)
+      rounds(left - 1, next)
+    }
+  }
+  List.zip(initial.to_list(), mixed.to_list())
+    |> List.flat_map(|(x, y)| Word.to_little_endian(x + y))
+    |> Word.to_bytes
+}
+
+# Counter 0 is reserved for the one-time Poly1305 key. Bytes.size is an
+# Int, so even the largest possible input cannot exhaust a 32-bit counter.
+fn crypt(key: Bytes, nonce: Bytes, input: Bytes) -> Bytes {
+  loop chunks(at: 0, counter: 1, parts: []) {
+    if at == input.size() {
+      Bytes.concat(parts.reverse())
+    } else {
+      end = at + Int.min(64, input.size() - at)
+      stream = block(key, nonce, counter)
+      piece = List.zip(input.slice(at, end).to_list(), stream.to_list())
+        |> List.map(|(x, y)| Int.bit_xor(x, y))
+        |> Word.to_bytes
+      chunks(end, counter + 1, [piece, ..parts])
+    }
+  }
+}
+
+# Base 2^26, least significant limb first. Reduced products and carries
+# fit in signed 64-bit words. No branch or array index depends on a limb.
+type Limbs(a: Int64, b: Int64, c: Int64, d: Int64, e: Int64)
+
+fn limb(data: Bytes, at: Int, shift: Int, mask: Int) -> Int64 {
+  word = Word.little_endian(data, at)
+  Int64.from_int(Int.bit_and(Int.shift_right_unsigned(word, shift), mask))
+}
+
+# Apply the RFC 8439 section 2.5 clamp while splitting r into limbs.
+fn clamp(key: Bytes) -> Limbs {
+  Limbs(
+    a: limb(key, 0, 0, 0x3ffffff),
+    b: limb(key, 3, 2, 0x3ffff03),
+    c: limb(key, 6, 4, 0x3ffc0ff),
+    d: limb(key, 9, 6, 0x3f03fff),
+    e: limb(key, 12, 8, 0x00fffff),
+  )
+}
+
+fn low(n: Int64) -> Int64 { Int64.bit_and(n, 0x3ffffff) }
+fn carry(n: Int64) -> Int64 { Int64.shift_right(n, 26) }
+
+# (h + n) * r mod (2^130 - 5). Every AEAD block is padded to 16 bytes
+# before the high bit at position 128 is added. Word reads past the last
+# byte of a partial block return zero.
+fn absorb(h: Limbs, r: Limbs, data: Bytes, at: Int) -> Limbs {
+  a = h.a + limb(data, at, 0, 0x3ffffff)
+  b = h.b + limb(data, at + 3, 2, 0x3ffffff)
+  c = h.c + limb(data, at + 6, 4, 0x3ffffff)
+  d = h.d + limb(data, at + 9, 6, 0x3ffffff)
+  e = h.e + limb(data, at + 12, 8, 0xffffff) + 0x1000000
+  # A term displaced by five limbs is multiplied by 5 modulo the prime.
+  x = a * r.a + 5 * (b * r.e + c * r.d + d * r.c + e * r.b)
+  y = a * r.b + b * r.a + 5 * (c * r.e + d * r.d + e * r.c) + carry(x)
+  z = a * r.c + b * r.b + c * r.a + 5 * (d * r.e + e * r.d) + carry(y)
+  u = a * r.d + b * r.c + c * r.b + d * r.a + 5 * e * r.e + carry(z)
+  v = a * r.e + b * r.d + c * r.c + d * r.b + e * r.a + carry(u)
+  first = low(x) + 5 * carry(v)
+  Limbs(a: low(first), b: low(y) + carry(first), c: low(z), d: low(u), e: low(v))
+}
+
+fn padded(h: Limbs, r: Limbs, input: Bytes) -> Limbs {
+  loop mac(at: 0, acc: h) {
+    if at == input.size() {
+      acc
+    } else {
+      next = at + Int.min(16, input.size() - at)
+      mac(next, absorb(acc, r, input, at))
+    }
+  }
+}
+
+fn pad_word(key: Bytes, at: Int) -> Int64 {
+  Int64.bit_and(Int64.from_int(Word.little_endian(key, at)), 0xffffffff)
+}
+
+fn finish(h: Limbs, key: Bytes) -> Bytes {
+  # h >= p exactly when h + 5 carries out of bit 129. Adding that
+  # carry times 5 subtracts p modulo 2^128. Pack and add s in one pass.
+  b = h.b + carry(h.a + 5)
+  c = h.c + carry(b)
+  d = h.d + carry(c)
+  e = h.e + carry(d)
+  x = h.a + 5 * carry(e) + Int64.shift_left(h.b, 26) + pad_word(key, 16)
+  y = Int64.shift_right(x, 32) + Int64.shift_left(h.c, 20) + pad_word(key, 20)
+  z = Int64.shift_right(y, 32) + Int64.shift_left(h.d, 14) + pad_word(key, 24)
+  w = Int64.shift_right(z, 32) + Int64.shift_left(h.e, 8) + pad_word(key, 28)
+  [x, y, z, w].flat_map(|n| Word.to_little_endian(Int64.to_int(n))) |> Word.to_bytes
+}
+
+fn authenticate(key: Bytes, nonce: Bytes, aad: Bytes, cipher: Bytes) -> Bytes {
+  otk = block(key, nonce, 0)
+  r = clamp(otk)
+  zero = Limbs(a: 0, b: 0, c: 0, d: 0, e: 0)
+  h = padded(zero, r, aad) |> padded(r, cipher)
+  lengths = [aad.size(), 0, cipher.size(), 0].flat_map(Word.to_little_endian) |> Word.to_bytes
+  finish(absorb(h, r, lengths, 0), otk)
+}
+
+@test
+fn rfc8439_block() {
+  key = Bytes.hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+  nonce = Bytes.hex("000000090000004a00000000")
+  expected = Bytes.hex("10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e").append(
+    Bytes.hex("d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"),
+  )
+  assert block(key, nonce, 1) == expected
+}
+
+@test
+fn rfc8439_aead() {
+  key = Bytes.hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+  nonce = Bytes.hex("070000004041424344454647")
+  aad = Bytes.hex("50515253c0c1c2c3c4c5c6c7")
+  plain = Bytes.concat(
+    [
+      Bytes.hex("4c616469657320616e642047656e746c656d656e206f662074686520636c6173"),
+      Bytes.hex("73206f66202739393a204966204920636f756c64206f6666657220796f75206f"),
+      Bytes.hex("6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73"),
+      Bytes.hex("637265656e20776f756c642062652069742e"),
+    ],
+  )
+  cipher = Bytes.concat(
+    [
+      Bytes.hex("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"),
+      Bytes.hex("3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"),
+      Bytes.hex("92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"),
+      Bytes.hex("3ff4def08e4b7a9de576d26586cec64b6116"),
+    ],
+  )
+  tag = Bytes.hex("1ae10b594f09e26a7e902ecbd0600691")
+  sealed = cipher.append(tag)
+  assert seal(key, nonce, aad, plain) == Some(sealed)
+  assert open(key, nonce, aad, sealed) == Some(plain)
+  bad_tag = Bytes.hex("1ae10b594f09e26a7e902ecbd0600690")
+  assert open(key, nonce, aad, cipher.append(bad_tag)) == None
+  assert open(key, nonce, aad.slice(1, aad.size()), sealed) == None
+  assert open(key, nonce, aad, sealed.slice(1, sealed.size())) == None
+}
+
+@test
+fn empty_record_and_invalid_lengths() {
+  key = Bytes.hex("0000000000000000000000000000000000000000000000000000000000000000")
+  nonce = Bytes.hex("000000000000000000000000")
+  empty = Bytes.empty()
+  tag = Bytes.hex("4eb972c9a8fb3a1b382bb4d36f5ffad1")
+  assert seal(key, nonce, empty, empty) == Some(tag)
+  assert open(key, nonce, empty, tag) == Some(empty)
+  assert open(key, nonce, empty, tag.slice(0, 15)) == None
+  assert open(nonce, nonce, empty, tag) == None
+  assert open(key, key, empty, tag) == None
+  assert seal(key, empty, empty, empty) == None
+  assert seal(empty, nonce, empty, empty) == None
+}
+
+# RFC 8439, Appendix A.3, vectors 10 and 11. Both use complete blocks,
+# so the same zero padding as in an AEAD record applies.
+@test
+fn rfc8439_poly1305_carries() {
+  key = Bytes.hex("0100000000000000040000000000000000000000000000000000000000000000")
+  initial = Limbs(a: 0, b: 0, c: 0, d: 0, e: 0)
+  r = clamp(key)
+  data = Bytes.concat(
+    [
+      Bytes.hex("e33594d7505e43b90000000000000000"),
+      Bytes.hex("3394d7505e4379cd0100000000000000"),
+      Bytes.hex("00000000000000000000000000000000"),
+    ],
+  )
+  h = padded(initial, r, data)
+  assert finish(h, key) == Bytes.hex("13000000000000000000000000000000")
+  next = absorb(h, r, Bytes.hex("01000000000000000000000000000000"), 0)
+  assert finish(next, key) == Bytes.hex("14000000000000005500000000000000")
+}

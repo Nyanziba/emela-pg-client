@@ -1,0 +1,251 @@
+# X25519 for TLS key shares. RFC 7748, sections 5 and 6.1.
+# The ladder uses a fixed sequence of field operations and masked swaps. This
+# source-level property does not guarantee constant time from a compiler or VM.
+import Std.Array.{Array}
+import Std.Bytes.{Bytes}
+
+const BASE_POINT: Bytes = Bytes.hex(
+  "0900000000000000000000000000000000000000000000000000000000000000",
+)
+
+## Derive the public key for a 32-byte secret scalar.
+pub fn public_key(scalar: Bytes) -> Option[Bytes] {
+  shared(scalar, BASE_POINT)
+}
+
+## Both inputs are 32 bytes, little-endian. Reject an all-zero shared secret.
+pub fn shared(scalar: Bytes, point: Bytes) -> Option[Bytes] {
+  if scalar.size() != 32 || point.size() != 32 {
+    None
+  } else {
+    result = encode(ladder(scalar, decode(point)))
+    total = result.to_list().fold(from: 0, f: Int.bit_or)
+    if total == 0 { None } else { Some(result) }
+  }
+}
+
+# Field arithmetic modulo p = 2^255 - 19. In radix B = 2^17, B^15 = 19 (mod p).
+# A reduced element has 15 little-endian limbs below B. Only encoding needs
+# the unique representative below p. add and sub give loose limbs below 3B.
+const LIMBS: Int = 15
+const MASK: Int64 = 0x1ffff
+
+fn small(n: Int64) -> Array[Int64] {
+  Array.repeat(0, LIMBS).set(0, n)
+}
+
+fn decode(point: Bytes) -> Array[Int64] {
+  # The last limb ends at bit 254, discarding the high bit per RFC 7748.
+  List.range(0, LIMBS).map(|i| {
+    bit = i * 17
+    at = bit / 8
+    word = point.get(at).or(0) + 256 * point.get(at + 1).or(0) + 65536 * point.get(at + 2).or(0)
+    Int64.bit_and(Int64.from_int(Int.shift_right(word, bit % 8)), MASK)
+  }) |> Array.from_list
+}
+
+fn encode(x: Array[Int64]) -> Bytes {
+  # x >= p exactly when x + 19 carries out of bit 254.
+  (_, overflow) = propagate(x, 19)
+  (canonical, _) = propagate(x, 19 * overflow)
+  octets = List.range(0, 32).map(|i| {
+    bit = i * 8
+    j = bit / 17
+    offset = bit % 17
+    lo = Int64.shift_right(canonical.get(j).or(0), offset)
+    hi = Int64.shift_left(canonical.get(j + 1).or(0), 17 - offset)
+    Int64.to_int(Int64.bit_and(lo + hi, 255))
+  })
+  Bytes.from_list(octets) match {
+    Some(bytes) -> bytes
+    None        -> panic("X25519 byte out of range")
+  }
+}
+
+fn add(x: Array[Int64], y: Array[Int64]) -> Array[Int64] {
+  loop next(i: 0, out: x) {
+    if i == LIMBS {
+      out
+    } else {
+      next(i + 1, out.set(i, out.get(i).or(0) + y.get(i).or(0)))
+    }
+  }
+}
+
+fn sub(x: Array[Int64], y: Array[Int64]) -> Array[Int64] {
+  # Add 2p limb by limb so the differences stay nonnegative.
+  loop next(i: 0, out: x) {
+    if i == LIMBS {
+      out
+    } else {
+      bias = if i == 0 { 2 * (MASK - 18) } else { 2 * MASK }
+      next(i + 1, out.set(i, out.get(i).or(0) + bias - y.get(i).or(0)))
+    }
+  }
+}
+
+fn propagate(x: Array[Int64], initial: Int64) -> (Array[Int64], Int64) {
+  loop next(i: 0, carry: initial, out: x) {
+    if i == LIMBS {
+      (out, carry)
+    } else {
+      v = out.get(i).or(0) + carry
+      next(i + 1, Int64.shift_right(v, 17), out.set(i, Int64.bit_and(v, MASK)))
+    }
+  }
+}
+
+# Coefficient k of the product, folding powers at and above B^15 back by 19.
+# Each sum has 15 terms bounded by 19 * (3B)^2, so it fits in 46 bits.
+fn coefficient(x: Array[Int64], y: Array[Int64], k: Int) -> Int64 {
+  loop next(i: 0, acc: 0) {
+    if i == LIMBS {
+      acc
+    } else {
+      j = k - i
+      b = if j < 0 { 19 * y.get(j + LIMBS).or(0) } else { y.get(j).or(0) }
+      next(i + 1, acc + x.get(i).or(0) * b)
+    }
+  }
+}
+
+fn mul(x: Array[Int64], y: Array[Int64]) -> Array[Int64] {
+  (low, high) = loop next(i: 0, carry: 0, out: Array.repeat(0, LIMBS)) {
+    if i == LIMBS {
+      (out, carry)
+    } else {
+      v = coefficient(x, y, i) + carry
+      next(i + 1, Int64.shift_right(v, 17), out.set(i, Int64.bit_and(v, MASK)))
+    }
+  }
+  # 19 * high < 2^34. Adding it can overflow the field width just once,
+  # in which case the remaining low part is below 2^34 and adding 19 fits.
+  (folded, last) = propagate(low, 19 * high)
+  (result, _) = propagate(folded, 19 * last)
+  result
+}
+
+fn square(x: Array[Int64]) -> Array[Int64] {
+  mul(x, x)
+}
+
+fn squares(x: Array[Int64], count: Int) -> Array[Int64] {
+  loop next(left: count, out: x) {
+    if left == 0 { out } else { next(left - 1, square(out)) }
+  }
+}
+
+# Raise to p - 2 = 2^255 - 21. Each mN holds z^(2^N - 1).
+fn inverse(z: Array[Int64]) -> Array[Int64] {
+  z2 = square(z)
+  z9 = mul(squares(z2, 2), z)
+  z11 = mul(z9, z2)
+  m5 = mul(square(z11), z9)
+  m10 = mul(squares(m5, 5), m5)
+  m20 = mul(squares(m10, 10), m10)
+  m40 = mul(squares(m20, 20), m20)
+  m50 = mul(squares(m40, 10), m10)
+  m100 = mul(squares(m50, 50), m50)
+  m200 = mul(squares(m100, 100), m100)
+  m250 = mul(squares(m200, 50), m50)
+  mul(squares(m250, 5), z11)
+}
+
+fn cswap(bit: Int, x: Array[Int64], y: Array[Int64]) -> (Array[Int64], Array[Int64]) {
+  mask = 0 - Int64.from_int(bit)
+  loop next(i: 0, a: x, b: y) {
+    if i == LIMBS {
+      (a, b)
+    } else {
+      u = a.get(i).or(0)
+      v = b.get(i).or(0)
+      d = Int64.bit_and(mask, Int64.bit_xor(u, v))
+      next(i + 1, a.set(i, Int64.bit_xor(u, d)), b.set(i, Int64.bit_xor(v, d)))
+    }
+  }
+}
+
+fn ladder(scalar: Bytes, u: Array[Int64]) -> Array[Int64] {
+  a24 = small(121665)
+  loop step(t: 254, prev: 0, x2: small(1), z2: small(0), x3: u, z3: small(1)) {
+    if t < 0 {
+      # Clamping fixes bit 0 to zero, so the final swap is the identity.
+      mul(x2, inverse(z2))
+    } else {
+      # Clamp by bit position. Bit 255 is never read.
+      bit = if t == 254 {
+        1
+      } else if t < 3 {
+        0
+      } else {
+        Int.bit_and(Int.shift_right(scalar.get(t / 8).or(0), t % 8), 1)
+      }
+      swap = Int.bit_xor(prev, bit)
+      (x, xp) = cswap(swap, x2, x3)
+      (z, zp) = cswap(swap, z2, z3)
+      a = add(x, z)
+      b = sub(x, z)
+      aa = square(a)
+      bb = square(b)
+      e = sub(aa, bb)
+      da = mul(sub(xp, zp), a)
+      cb = mul(add(xp, zp), b)
+      step(
+        t - 1,
+        bit,
+        mul(aa, bb),
+        mul(e, add(aa, mul(a24, e))),
+        square(add(da, cb)),
+        mul(u, square(sub(da, cb))),
+      )
+    }
+  }
+}
+
+@test
+fn rfc7748_section_5_2() {
+  k1 = Bytes.hex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+  u1 = Bytes.hex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+  r1 = Bytes.hex("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+  assert shared(k1, u1) == Some(r1)
+  k2 = Bytes.hex("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")
+  u2 = Bytes.hex("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")
+  r2 = Bytes.hex("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")
+  assert shared(k2, u2) == Some(r2)
+}
+
+@test
+fn rfc7748_section_6_1() {
+  a = Bytes.hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+  b = Bytes.hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+  alice = Bytes.hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+  bob = Bytes.hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+  secret = Bytes.hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+  assert public_key(a) == Some(alice)
+  assert public_key(b) == Some(bob)
+  assert shared(a, bob) == Some(secret)
+  assert shared(b, alice) == Some(secret)
+}
+
+@test
+fn accepts_noncanonical_input_and_clamps_scalar() {
+  # p + 9, with the ignored high bit set. The scalar has the same clamped
+  # value as BASE_POINT, the input for the first iteration in section 5.2.
+  u = Bytes.hex("f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+  k = Bytes.hex("0f000000000000000000000000000000000000000000000000000000000000c0")
+  first = Bytes.hex("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079")
+  assert encode(decode(u)) == BASE_POINT
+  assert shared(k, u) == Some(first)
+}
+
+@test
+fn rejects_invalid_lengths_and_zero_secret() {
+  short = BASE_POINT.slice(0, 31)
+  long = BASE_POINT.append(Bytes.hex("00"))
+  assert public_key(short) == None
+  assert shared(long, BASE_POINT) == None
+  assert shared(BASE_POINT, short) == None
+  assert shared(BASE_POINT, long) == None
+  assert shared(BASE_POINT, encode(small(0))) == None
+  assert shared(BASE_POINT, encode(small(1))) == None
+}

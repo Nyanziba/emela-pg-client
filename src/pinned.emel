@@ -1,0 +1,268 @@
+# A direct trust relationship with one provisioned certificate. No CA store, path building,
+# CN fallback, wildcard expansion or trust on first use. Only parse the LOCAL certificate.
+import Std.Bytes.{Bytes}
+import Std.Instant.{Instant}
+import Transport.{TransportError}
+
+pub opaque type Pin(der: Bytes, modulus: Bytes)
+
+fn invalid() -> TransportError { TransportError(message: "TLS: unsupported server certificate") }
+
+fn octet(b: Bytes, at: Int) -> Int fails TransportError { b.get(at).or_fail(invalid()) }
+
+# Read one definite-length DER value and the remaining input. The certificate is bounded
+# to 65535 bytes and non-minimal encodings are rejected.
+fn take(input: Bytes, tag: Int) -> (Bytes, Bytes) fails TransportError {
+  if octet(input, 0) != tag { fail invalid() }
+  first = octet(input, 1)
+  (start, n) = first match {
+    129 -> {
+      length = octet(input, 2)
+      if length < 128 { fail invalid() }
+      (3, length)
+    }
+    130 -> {
+      length = octet(input, 2) * 256 + octet(input, 3)
+      if length < 256 { fail invalid() }
+      (4, length)
+    }
+    _ -> {
+      if first > 127 { fail invalid() }
+      (2, first)
+    }
+  }
+  if start + n > input.size() { fail invalid() }
+  (input.slice(start, start + n), input.slice(start + n, input.size()))
+}
+
+fn only(input: Bytes, tag: Int) -> Bytes fails TransportError {
+  (value, rest) = take(input, tag)
+  if !rest.is_empty() { fail invalid() }
+  value
+}
+
+fn digits(b: Bytes, i: Int) -> String fails TransportError {
+  b.slice(i, i + 2).decode_utf8().or_fail(invalid())
+}
+
+fn year_prefix(b: Bytes, kind: Int) -> String fails TransportError {
+  if kind == 24 {
+    digits(b, 0)
+  } else if octet(b, 0) >= 53 {
+    "19"
+  } else {
+    "20"
+  }
+}
+
+fn time(b: Bytes, kind: Int) -> Instant fails TransportError {
+  if kind != 23 && kind != 24 { fail invalid() }
+  offset = if kind == 23 { 2 } else { 4 }
+  if b.size() != offset + 11 || octet(b, offset + 10) != 90 { fail invalid() }
+  if !b.slice(0, offset + 10).to_list().all(|c| c >= 48 && c <= 57) { fail invalid() }
+  century = year_prefix(b, kind)
+  year = "#{century}#{digits(b, offset - 2)}"
+  date = "#{year}-#{digits(b, offset)}-#{digits(b, offset + 2)}"
+  clock = "#{digits(b, offset + 4)}:#{digits(b, offset + 6)}:#{digits(b, offset + 8)}"
+  Instant.parse("#{date}T#{clock}Z") escape { ParseError(..) -> fail invalid() }
+}
+
+fn validity(b: Bytes, now: Instant) -> () fails TransportError {
+  start_tag = octet(b, 0)
+  (start, rest) = take(b, start_tag)
+  end_tag = octet(rest, 0)
+  end = only(rest, end_tag)
+  if now < time(start, start_tag) || now > time(end, end_tag) {
+    fail TransportError(message: "TLS: certificate is outside its validity period")
+  }
+}
+
+fn public_key(b: Bytes) -> Bytes fails TransportError {
+  (algorithm, rest) = take(b, 48)
+  # rsaEncryption with NULL parameters. The PSS verifier uses e = 65537.
+  if algorithm != Bytes.hex("06092a864886f70d0101010500") { fail invalid() }
+  bits = only(rest, 3)
+  if octet(bits, 0) != 0 { fail invalid() }
+  rsa = only(bits.slice(1, bits.size()), 48)
+  (modulus, exponent) = take(rsa, 2)
+  if only(exponent, 2) != Bytes.hex("010001") { fail invalid() }
+  if octet(modulus, 0) != 0 || octet(modulus, 1) < 128 { fail invalid() }
+  size = modulus.size() - 1
+  if size != 256 && size != 384 && size != 512 { fail invalid() }
+  if octet(modulus, size) % 2 == 0 { fail invalid() }
+  modulus.slice(1, modulus.size())
+}
+
+fn dns_label(label: String) -> Bool {
+  label.byte_size() >= 1
+    && label.byte_size() <= 63
+    && !label.starts_with("-")
+    && !label.ends_with("-")
+    && label.code_points().all(|c| {
+      (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c == 45
+    })
+}
+
+fn dns_name(host: String) -> Bool {
+  host.byte_size() <= 253
+    && !host.code_points().all(|c| (c >= 48 && c <= 57) || c == 46)
+    && host.split(".").all(dns_label)
+}
+
+fn matches_san(names: Bytes, dns: String) -> Bool fails TransportError {
+  loop check(rest: only(names, 48), found: False) {
+    if rest.is_empty() {
+      found
+    } else {
+      tag = octet(rest, 0)
+      (value, more) = take(rest, tag)
+      matched = tag == 130 && value.decode_utf8().or_fail(invalid()).to_ascii_lowercase() == dns
+      check(more, found || matched)
+    }
+  }
+}
+
+fn server_usage(value: Bytes) -> Bool fails TransportError {
+  loop check(rest: only(value, 48), found: False) {
+    if rest.is_empty() {
+      found
+    } else {
+      (oid, more) = take(rest, 6)
+      check(more, found || oid == Bytes.hex("2b06010505070301"))
+    }
+  }
+}
+
+fn extension_data(tail: Bytes) -> (Bool, Bytes) fails TransportError {
+  critical = octet(tail, 0) == 1
+  data = if critical {
+    (flag, value) = take(tail, 1)
+    if flag != Bytes.hex("ff") { fail invalid() }
+    value
+  } else {
+    tail
+  }
+  (critical, only(data, 4))
+}
+
+fn check_extension(oid: Bytes, tail: Bytes, dns: String) -> () fails TransportError {
+  (critical, value) = extension_data(tail)
+  if oid == Bytes.hex("551d11") {
+    if !matches_san(value, dns) { fail TransportError(message: "TLS: wrong server DNS name") }
+  } else if oid == Bytes.hex("551d0f") {
+    if octet(only(value, 3), 1) < 128 { fail invalid() }
+  } else if oid == Bytes.hex("551d25") {
+    if !server_usage(value) { fail invalid() }
+  } else if critical && oid != Bytes.hex("551d13") {
+    fail invalid()
+  }
+}
+
+fn extensions(b: Bytes, dns: String) -> () fails TransportError {
+  loop check(rest: only(only(b, 163), 48), seen: []) {
+    if rest.is_empty() {
+      if !seen.any(|oid| oid == Bytes.hex("551d11")) {
+        fail TransportError(message: "TLS: missing subjectAltName")
+      }
+    } else {
+      (ext, more) = take(rest, 48)
+      (oid, tail) = take(ext, 6)
+      if seen.any(|prior| prior == oid) { fail invalid() }
+      check_extension(oid, tail, dns)
+      check(more, [oid, ..seen])
+    }
+  }
+}
+
+## Parse a single trusted leaf PEM and require an exact DNS SAN and a current validity interval.
+pub fn parse(pem: String, host: String, now: Instant) -> Pin fails TransportError {
+  dns = host.to_ascii_lowercase()
+  if !dns_name(dns) { fail TransportError(message: "TLS: expected an ASCII DNS name") }
+  if pem.byte_size() > 100000 { fail invalid() }
+  compact = pem.trim().split("\r").join("").split("\n").join("")
+  der = compact.split("-----BEGIN CERTIFICATE-----") match {
+    ["", encoded] -> encoded.split("-----END CERTIFICATE-----") match {
+      [s, ""] -> Bytes.from_base64(s).or_fail(invalid())
+      _       -> fail invalid()
+    }
+    _ -> fail invalid()
+  }
+  if der.size() > 65535 { fail invalid() }
+  (tbs, signature) = take(only(der, 48), 48)
+  (_, bits) = take(signature, 48)
+  _ = only(bits, 3)
+  (version, serial) = take(tbs, 160)
+  if version != Bytes.hex("020102") { fail invalid() }
+  (_, algorithm) = take(serial, 2)
+  (_, issuer) = take(algorithm, 48)
+  (_, period) = take(issuer, 48)
+  (dates, subject) = take(period, 48)
+  validity(dates, now)
+  (_, key) = take(subject, 48)
+  (spki, ext) = take(key, 48)
+  extensions(ext, dns)
+  Pin(der:, modulus: public_key(spki))
+}
+
+## The peer must present the exact certificate provisioned by the client.
+pub fn verify(pin: Pin, leaf: Bytes) -> Bytes fails TransportError {
+  if leaf != pin.der { fail TransportError(message: "TLS: server certificate pin mismatch") }
+  pin.modulus
+}
+
+@test
+fn dates_and_names() {
+  assert time(Bytes.encode_utf8("491231235959Z"), 23) == Instant.parse("2049-12-31T23:59:59Z")
+  assert time(Bytes.encode_utf8("500101000000Z"), 23) == Instant.parse("1950-01-01T00:00:00Z")
+  assert time(Bytes.encode_utf8("20500101000000Z"), 24) == Instant.parse("2050-01-01T00:00:00Z")
+  assert matches_san(Bytes.hex("300b82094c4f43414c484f5354"), "localhost")
+  assert !matches_san(Bytes.hex("300b82094c4f43414c484f5354"), "host")
+  assert dns_name("db-1.example.org")
+  assert !dns_name("127.0.0.1")
+  assert !dns_name("db..example")
+  assert !dns_name("*.example")
+}
+
+@test
+fn rejects_invalid_der_and_expired_pins() {
+  [Bytes.hex("3080"), Bytes.hex("30810100"), Bytes.hex("300200")].each(|b| {
+    rejected = {
+      _ = only(b, 48)
+      False
+    } escape { TransportError(..) -> True }
+    assert rejected
+  })
+  interval = Bytes.hex("170d3233303130313030303030305a170d3234303130313030303030305a")
+  validity(interval, Instant.parse("2023-04-01T00:00:00Z"))
+  expired = {
+    validity(interval, Instant.parse("2025-01-01T00:00:00Z"))
+    False
+  } escape { TransportError(..) -> True }
+  assert expired
+}
+
+@test
+fn invalid_certificate_fields() {
+  not_a_name = {
+    _ = matches_san(Bytes.hex("30038201ff"), "localhost")
+    False
+  } escape { TransportError(..) -> True }
+  assert not_a_name
+  bad_date = {
+    _ = time(Bytes.encode_utf8("990230000000Z"), 23)
+    False
+  } escape { TransportError(..) -> True }
+  assert bad_date
+  missing_san = {
+    extensions(Bytes.hex("a3023000"), "localhost")
+    False
+  } escape { TransportError(message:) -> message == "TLS: missing subjectAltName" }
+  assert missing_san
+  pin = Pin(der: Bytes.hex("abcd"), modulus: Bytes.hex("ff"))
+  assert verify(pin, Bytes.hex("abcd")) == Bytes.hex("ff")
+  mismatch = {
+    _ = verify(pin, Bytes.hex("abce"))
+    False
+  } escape { TransportError(message:) -> message == "TLS: server certificate pin mismatch" }
+  assert mismatch
+}

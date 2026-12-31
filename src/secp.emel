@@ -1,0 +1,309 @@
+# TLS secp256r1 (P-256). Parameters and ECDH test vectors from RFC 5903.
+# The multiplication uses 256 double-and-add-always rounds and masked
+# selection. Compilers and VMs need not preserve constant-time behavior.
+import Std.Array.{Array}
+import Std.Bytes.{Bytes}
+
+## The uncompressed 65-byte SEC 1 public key. The scalar must be a big-endian
+## 32-byte integer in [1, n-1], where n is the order of P-256.
+pub fn public_key(scalar: Bytes) -> Option[Bytes] {
+  agreement(scalar, GENERATOR).map(|q| Bytes.concat([Bytes.hex("04"), encode(q.x), encode(q.y)]))
+}
+
+## Return the 32-byte big-endian ECDH x coordinate, retaining leading zeroes.
+## Reject invalid scalars and any peer key except an uncompressed P-256 point.
+pub fn shared(scalar: Bytes, point: Bytes) -> Option[Bytes] {
+  agreement(scalar, point).map(|q| encode(q.x))
+}
+
+# RFC 5903 section 3.1. Coordinates are affine unless marked projective.
+const GENERATOR: Bytes = Bytes.concat(
+  [
+    Bytes.hex("04"),
+    Bytes.hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"),
+    Bytes.hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
+  ],
+)
+const ORDER: Bytes = Bytes.hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+const PRIME: Bytes = Bytes.hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+const CURVE_B: Bytes = Bytes.hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b")
+const INVERSE_EXPONENT: Bytes = Bytes.hex(
+  "ffffffff00000001000000000000000000000000fffffffffffffffffffffffd",
+)
+
+# Eleven little-endian radix 2^24 limbs fit 2p without an extra carry.
+# Field elements are stored as xR mod p, with Montgomery radix R = 2^264.
+const WIDTH: Int = 11
+const MASK: Int64 = 0xffffff
+const P: Array[Int64] = unpack(PRIME)
+const R_SQUARED: Array[Int64] = unpack(
+  Bytes.hex("0004fffffffdfffffffffffffffefffffffbffffffff00000000000000030000"),
+)
+const ZERO: Array[Int64] = Array.repeat(0, WIDTH)
+const UNIT: Array[Int64] = ZERO.set(0, 1)
+const ONE: Array[Int64] = mul(UNIT, R_SQUARED)
+const B: Array[Int64] = mul(unpack(CURVE_B), R_SQUARED)
+
+fn unpack(bytes: Bytes) -> Array[Int64] {
+  List.range(0, WIDTH).map(|i| {
+    j = 31 - 3 * i
+    Int64.from_int(
+      bytes.get(j).or(0) + 256 * bytes.get(j - 1).or(0) + 65536 * bytes.get(j - 2).or(0),
+    )
+  }) |> Array.from_list
+}
+
+fn encode(x: Array[Int64]) -> Bytes {
+  raw = mul(x, UNIT)
+  octets = List.range(0, 32).map(|i| {
+    j = 31 - i
+    limb = raw.get(j / 3).or(0)
+    Int64.to_int(Int64.bit_and(Int64.shift_right(limb, 8 * (j % 3)), 255))
+  })
+  Bytes.from_list(octets) match {
+    Some(bytes) -> bytes
+    None        -> panic("P-256 byte out of range")
+  }
+}
+
+# x + sign*y modulo R with the signed carry. For subtraction the carry is
+# -1 when x < y, and 0 otherwise. This also provides a full-width comparison.
+fn combine(x: Array[Int64], y: Array[Int64], sign: Int64) -> (Array[Int64], Int64) {
+  loop next(i: 0, out: x, carry: 0) {
+    if i == WIDTH {
+      (out, carry)
+    } else {
+      v = out.get(i).or(0) + sign * y.get(i).or(0) + carry
+      next(i + 1, out.set(i, Int64.bit_and(v, MASK)), Int64.shift_right(v, 24))
+    }
+  }
+}
+
+# Select y for an all-ones mask and x for a zero mask.
+fn select(mask: Int64, x: Array[Int64], y: Array[Int64]) -> Array[Int64] {
+  loop next(i: 0, out: x) {
+    if i == WIDTH {
+      out
+    } else {
+      v = out.get(i).or(0)
+      diff = Int64.bit_xor(v, y.get(i).or(0))
+      next(i + 1, out.set(i, Int64.bit_xor(v, Int64.bit_and(mask, diff))))
+    }
+  }
+}
+
+# One conditional subtraction suffices for 0 <= x < 2p.
+fn reduce(x: Array[Int64]) -> Array[Int64] {
+  (difference, borrow) = combine(x, P, -1)
+  select(borrow, difference, x)
+}
+
+fn add(x: Array[Int64], y: Array[Int64]) -> Array[Int64] {
+  (sum, _) = combine(x, y, 1)
+  reduce(sum)
+}
+
+fn sub(x: Array[Int64], y: Array[Int64]) -> Array[Int64] {
+  (difference, borrow) = combine(x, y, -1)
+  (result, _) = combine(difference, P, 0 - borrow)
+  result
+}
+
+fn triple(x: Array[Int64]) -> Array[Int64] {
+  add(x, add(x, x))
+}
+
+# One word of Montgomery multiplication, base w = 2^24.
+# p = -1 mod w, so m is just the low word of t + digit*y. Each round
+# computes (t + digit*y + m*p) / w, which stays below 2p. The two products,
+# limb and carry in v sum to less than 2^49.
+fn montgomery_step(t: Array[Int64], digit: Int64, y: Array[Int64]) -> Array[Int64] {
+  low = t.get(0).or(0) + digit * y.get(0).or(0)
+  m = Int64.bit_and(low, MASK)
+  carry0 = Int64.shift_right(low + m * MASK, 24)
+  loop next(i: 1, carry: carry0, out: t) {
+    if i == WIDTH {
+      out.set(WIDTH - 1, carry)
+    } else {
+      v = out.get(i).or(0) + digit * y.get(i).or(0) + m * P.get(i).or(0) + carry
+      next(i + 1, Int64.shift_right(v, 24), out.set(i - 1, Int64.bit_and(v, MASK)))
+    }
+  }
+}
+
+fn mul(x: Array[Int64], y: Array[Int64]) -> Array[Int64] {
+  loop next(i: 0, t: ZERO) {
+    if i == WIDTH {
+      reduce(t)
+    } else {
+      next(i + 1, montgomery_step(t, x.get(i).or(0), y))
+    }
+  }
+}
+
+fn bit(bytes: Bytes, i: Int) -> Int {
+  Int.bit_and(Int.shift_right(bytes.get(i / 8).or(0), 7 - i % 8), 1)
+}
+
+fn inverse(z: Array[Int64]) -> Array[Int64] {
+  # Fermat inversion. The exponent p - 2 is public and fixed.
+  loop next(i: 0, acc: ONE) {
+    if i == 256 {
+      acc
+    } else {
+      square = mul(acc, acc)
+      next(i + 1, if bit(INVERSE_EXPONENT, i) == 1 { mul(square, z) } else { square })
+    }
+  }
+}
+
+type Affine(x: Array[Int64], y: Array[Int64])
+type Projective(x: Array[Int64], y: Array[Int64], z: Array[Int64])
+
+# Complete addition including doubling and the identity (0:1:0). Homogeneous
+# coordinates x = X/Z and y = Y/Z. Renes, Costello and Batina, Appendix A.2,
+# EFD add-2015-rcb-3 for curves with a = -3.
+fn point_add(q: Projective, r: Projective) -> Projective {
+  xx = mul(q.x, r.x)
+  yy = mul(q.y, r.y)
+  zz = mul(q.z, r.z)
+  xy = sub(mul(add(q.x, q.y), add(r.x, r.y)), add(xx, yy))
+  yz = sub(mul(add(q.y, q.z), add(r.y, r.z)), add(yy, zz))
+  xz = sub(mul(add(q.x, q.z), add(r.x, r.z)), add(xx, zz))
+  offset = triple(sub(xz, mul(B, zz)))
+  plus = add(yy, offset)
+  minus = sub(yy, offset)
+  u = triple(sub(sub(mul(B, xz), triple(zz)), xx))
+  v = triple(sub(xx, zz))
+  Projective(
+    x: sub(mul(xy, plus), mul(yz, u)),
+    y: add(mul(plus, minus), mul(v, u)),
+    z: add(mul(yz, minus), mul(xy, v)),
+  )
+}
+
+fn multiply(scalar: Bytes, q: Projective) -> Projective {
+  identity = Projective(x: ZERO, y: ONE, z: ZERO)
+  loop next(i: 0, acc: identity) {
+    if i == 256 {
+      acc
+    } else {
+      doubled = point_add(acc, acc)
+      incremented = point_add(doubled, q)
+      mask = 0 - Int64.from_int(bit(scalar, i))
+      next(
+        i + 1,
+        Projective(
+          x: select(mask, doubled.x, incremented.x),
+          y: select(mask, doubled.y, incremented.y),
+          z: select(mask, doubled.z, incremented.z),
+        ),
+      )
+    }
+  }
+}
+
+fn valid_scalar(scalar: Bytes) -> Bool {
+  if scalar.size() != 32 {
+    False
+  } else {
+    k = unpack(scalar)
+    (_, below_order) = combine(k, unpack(ORDER), -1)
+    Int64.bit_and(below_order, k.fold(from: 0, f: Int64.bit_or)) != 0
+  }
+}
+
+fn agreement(scalar: Bytes, point: Bytes) -> Option[Affine] {
+  if !valid_scalar(scalar) || point.size() != 65 || point.get(0) != Some(4) {
+    None
+  } else {
+    raw_x = unpack(point.slice(1, 33))
+    raw_y = unpack(point.slice(33, 65))
+    (_, x_ok) = combine(raw_x, P, -1)
+    (_, y_ok) = combine(raw_y, P, -1)
+    if x_ok == 0 || y_ok == 0 {
+      None
+    } else {
+      x = mul(raw_x, R_SQUARED)
+      y = mul(raw_y, R_SQUARED)
+      rhs = add(sub(mul(mul(x, x), x), triple(x)), B)
+      # The uncompressed encoding excludes infinity. P-256 has cofactor 1.
+      if mul(y, y) != rhs {
+        None
+      } else {
+        result = multiply(scalar, Projective(x:, y:, z: ONE))
+        if result.z.fold(from: 0, f: Int64.bit_or) == 0 {
+          None
+        } else {
+          iz = inverse(result.z)
+          Some(Affine(x: mul(result.x, iz), y: mul(result.y, iz)))
+        }
+      }
+    }
+  }
+}
+
+@test
+fn rfc5903_section_8_1() {
+  a = Bytes.hex("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433")
+  b = Bytes.hex("c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53")
+  initiator = Bytes.concat(
+    [
+      Bytes.hex("04"),
+      Bytes.hex("dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c3772581180"),
+      Bytes.hex("5271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3"),
+    ],
+  )
+  responder = Bytes.concat(
+    [
+      Bytes.hex("04"),
+      Bytes.hex("d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf63"),
+      Bytes.hex("56fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab"),
+    ],
+  )
+  secret = Bytes.hex("d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de")
+  assert public_key(a) == Some(initiator)
+  assert public_key(b) == Some(responder)
+  assert shared(a, responder) == Some(secret)
+  assert shared(b, initiator) == Some(secret)
+}
+
+@test
+fn scalar_boundaries() {
+  first = Bytes.hex("0000000000000000000000000000000000000000000000000000000000000001")
+  last = Bytes.hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550")
+  minus_gy = Bytes.hex("b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a")
+  assert public_key(first) == Some(GENERATOR)
+  assert public_key(last) == Some(GENERATOR.slice(0, 33).append(minus_gy))
+  assert public_key(first.slice(1, 32)) == None
+  assert public_key(first.append(Bytes.hex("00"))) == None
+  assert public_key(encode(ZERO)) == None
+  assert public_key(ORDER) == None
+  assert shared(PRIME, GENERATOR) == None
+}
+
+@test
+fn rejects_bad_points() {
+  k = Bytes.hex("0000000000000000000000000000000000000000000000000000000000000001")
+  x = GENERATOR.slice(1, 33)
+  y = GENERATOR.slice(33, 65)
+  assert shared(k, Bytes.hex("00")) == None
+  assert shared(k, Bytes.hex("03").append(x)) == None
+  assert shared(k, GENERATOR.slice(0, 64)) == None
+  assert shared(k, GENERATOR.append(Bytes.hex("00"))) == None
+  assert shared(k, Bytes.concat([Bytes.hex("06"), x, y])) == None
+  assert shared(k, Bytes.concat([Bytes.hex("04"), PRIME, y])) == None
+  assert shared(k, Bytes.concat([Bytes.hex("04"), x, PRIME])) == None
+  assert shared(k, Bytes.concat([Bytes.hex("04"), x, encode(ZERO)])) == None
+}
+
+@test
+fn coordinate_must_be_canonical() {
+  # The finite point with x = 0 and the even root of b. Substituting p for
+  # x would still satisfy the equation if the decoder silently reduced it.
+  k = Bytes.hex("0000000000000000000000000000000000000000000000000000000000000001")
+  y = Bytes.hex("66485c780e2f83d72433bd5d84a06bb6541c2af31dae871728bf856a174f93f4")
+  zero = Bytes.hex("0000000000000000000000000000000000000000000000000000000000000000")
+  assert shared(k, Bytes.concat([Bytes.hex("04"), zero, y])) == Some(zero)
+  assert shared(k, Bytes.concat([Bytes.hex("04"), PRIME, y])) == None
+}

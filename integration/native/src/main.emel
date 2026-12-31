@@ -1,6 +1,10 @@
 import Std.Process.{Process, Args}
 import PgNative
 import Smoke
+import Std.Env.{Env}
+import Std.FileSystem.{FileSystem}
+import Std.Console.{Console}
+import Tls
 import PgClient.Transport.{TransportError}
 
 fn main() {
@@ -9,5 +13,16 @@ fn main() {
     raw = args.get(0).or_fail(TransportError(message: "expected a PostgreSQL port"))
     port = Int.parse(raw)
     PgNative.local(port, || Smoke.run(False))
+    env <- Env
+    env.get("PGSSLROOTCERT") match {
+      None -> ()
+      Some(path) -> {
+        fs <- FileSystem
+        pem = fs.read_text(path)
+        PgNative.connect("localhost", port, pem, Smoke.credentials(), Tls.exercise)
+        console <- Console
+        console.print_line("OK direct Native TLS 1.3 with pinned certificate and large parameter")
+      }
+    }
   }
 }

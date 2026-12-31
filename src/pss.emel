@@ -1,0 +1,186 @@
+# TLS 1.3 CertificateVerify (RFC 8446 §4.2.3, RFC 8017 §§5.2.2, 9.1.2).
+# Public-key verification only. The caller must authenticate the key, check its
+# algorithm and exponent, and construct the complete CertificateVerify input.
+import Std.Bytes.{Bytes}
+import Hash
+
+## RSA-PSS, SHA-256, MGF1-SHA-256 and a 32-byte salt. Exponent 65537.
+## The unsigned big-endian modulus must have exactly 2048, 3072 or 4096 bits.
+pub fn verify(modulus: Bytes, message: Bytes, signature: Bytes) -> Bool {
+  size = modulus.size()
+  if size != 256 && size != 384 && size != 512 {
+    False
+  } else if (
+    signature.size() != size || modulus.get(0).or(0) < 128 || modulus.get(size - 1).or(0) % 2 == 0
+  ) {
+    False
+  } else if signature.to_list() >= modulus.to_list() {
+    False
+  } else {
+    matches_pss(recover(modulus, signature), message)
+  }
+}
+
+# For these key sizes emBits = modBits - 1 leaves one unused high bit.
+fn matches_pss(em: Bytes, message: Bytes) -> Bool {
+  end = em.size() - 1
+  if em.get(end) != Some(0xbc) || em.get(0).or(255) >= 128 {
+    False
+  } else {
+    length = end - 32
+    h = em.slice(length, end)
+    # MGF1's four-byte counter never exceeds 14 for a 4096-bit key.
+    mask = List.range(0, (length + 31) / 32).flat_map(|i| {
+      counter = Bytes.from_list([0, 0, 0, i]).or(Bytes.empty())
+      Hash.sha256(h.append(counter)).to_list()
+    })
+    db = em.slice(0, length).to_list().zip(mask).map(|(a, b)| Int.bit_xor(a, b))
+    # DB = PS || 0x01 || salt. Ignore only the unused bit after unmasking.
+    separator = length - 33
+    if (
+      db.head().or(255).bit_and(127) != 0
+        || db.tail().take(separator - 1).any(|x| x != 0)
+        || db.get(separator) != Some(1)
+    ) {
+      False
+    } else {
+      salt = Bytes.from_list(db.drop(separator + 1)).or(Bytes.empty())
+      data = Bytes.concat([Bytes.hex("0000000000000000"), Hash.sha256(message), salt])
+      Hash.constant_time_equal(h, Hash.sha256(data))
+    }
+  }
+}
+
+# Fixed-width little-endian words, radix 2^16. Each inner sum is bounded by
+# two products and carries, well inside the signed range of Int64.
+const MASK: Int64 = 65535
+
+fn words(b: Bytes) -> List[Int64] {
+  List.range(0, b.size() / 2).map(|i| {
+    pos = b.size() - 2 - 2 * i
+    Int64.from_int(b.get(pos).or(0) * 256 + b.get(pos + 1).or(0))
+  })
+}
+
+# x < 2n, with any extra carry kept in the most significant word.
+fn reduce(x: List[Int64], n: List[Int64]) -> List[Int64] {
+  loop sub(a: x, b: n, carry: Int64.from_int(0), out: []) {
+    (a, b) match {
+      ([u, ..us], [v, ..vs]) -> {
+        d = u - v + carry
+        sub(us, vs, d.shift_right(16), [d.bit_and(MASK), ..out])
+      }
+      _ -> if carry < 0 { x } else { out.reverse() }
+    }
+  }
+}
+
+# Montgomery product a * b / R modulo n, R = 2^modBits.
+fn mont(a: List[Int64], b: List[Int64], n: List[Int64], factor: Int64) -> List[Int64] {
+  zero = Int64.from_int(0)
+  start = n.map(|_| zero)
+  t = b.fold(start, |acc, digit| {
+    # The low word of acc + a*digit + n*q is zero, so drop it after the addition.
+    q = ((acc.head().or(0) + a.head().or(0) * digit) * factor).bit_and(MASK)
+    loop add(ts: acc, xs: a, ns: n, carry: zero, out: []) {
+      (ts, xs, ns) match {
+        ([v, ..vs], [x, ..rest], [m, ..ms]) -> {
+          s = v + x * digit + m * q + carry
+          add(vs, rest, ms, s.shift_right(16), [s.bit_and(MASK), ..out])
+        }
+        _ -> [carry, ..out].reverse().tail()
+      }
+    }
+  })
+  reduce(t, n)
+}
+
+# R^2 mod n converts a signature into Montgomery form. Start with R mod n,
+# double once per word and square four times in that representation.
+fn r_squared(n: List[Int64], factor: Int64) -> List[Int64] {
+  count = n.length()
+  r: List[Int64] = List.range(0, count).map(|i| if i == count - 1 { 65536 } else { 0 })
+  scaled = n.fold(reduce(r, n), |x, _| {
+    loop twice(xs: x, carry: Int64.from_int(0), out: []) {
+      xs match {
+        [top] -> reduce([top * 2 + carry, ..out].reverse(), n)
+        [v, ..rest] -> {
+          sum = v * 2 + carry
+          twice(rest, sum.shift_right(16), [sum.bit_and(MASK), ..out])
+        }
+        []    -> panic("empty modulus")
+      }
+    }
+  })
+  List.range(0, 4).fold(scaled, |x, _| mont(x, x, n, factor))
+}
+
+fn recover(modulus: Bytes, signature: Bytes) -> Bytes {
+  n = words(modulus)
+  s = words(signature)
+  # For odd n, Newton iteration doubles the known inverse bits each round.
+  low = n.head().or(0)
+  inverse = List.range(0, 4).fold(Int64.from_int(1), |v, _| (v * (2 - low * v)).bit_and(MASK))
+  factor = (0 - inverse).bit_and(MASK)
+  start = mont(s, r_squared(n, factor), n, factor)
+  # e = 2^16 + 1. The last product by the unscaled signature also removes R.
+  squared = List.range(0, 16).fold(start, |x, _| mont(x, x, n, factor))
+  raw = mont(squared, s, n, factor).reverse().flat_map(|v| [v.to_int() / 256, v.to_int() % 256])
+  Bytes.from_list(raw).or(Bytes.empty())
+}
+
+# OpenSSL dgst -sha256, RSA-PSS and MGF1-SHA-256, with 32-byte and 16-byte salts.
+@test
+fn openssl_2048() {
+  message = Bytes.encode_utf8("Emela PgClient TLS 1.3 CertificateVerify")
+  n = Bytes.from_base64(
+    String.concat(
+      [
+        "oG3+LPFCVHUppNbjExytiM7OKpOf2656GpQJM7gksStrR89rLRdlbYIJc43cTsCk",
+        "uxz0L+Gxr3NGjMRoxa6QDFrHHTeb/CkRfdsXXerBIYp7et+uNKt8c0yEy51Yqv67",
+        "oSQoY/3Btt+K3HI4hvLiIMx46kCYLXtDOpXlqFxzz2XrxGj4+GoH++otFYBBCmFd",
+        "G81g1G5EIF0DyXGKoE0OHUP4zjRL0mj0M0vGkZuNo8yx2Uf/zENt4h1TNPWLVGQN",
+        "wwoF2PfBCkW1Luc9VftLw+bYGcmt6ml9tQvIG+pfeLBdIjWmi4vwgnfjPVhmBMYb",
+        "jbVKHs1pWtzeMo4YSebWXQ==",
+      ],
+    ),
+  ).or(Bytes.empty())
+  sig = Bytes.from_base64(
+    String.concat(
+      [
+        "Z4/1sTLjG+wvoQS8YGPQrq4Rb8MD958Y4ulJodjey3a2pVIqF61mPmiRW9yF4nBX",
+        "t4HyRMrR5+VD2ksAv4/AYkuuK+QZBRRXZMrS0XHLTaFxd/hTENt2PB7Ql2ps4ndd",
+        "uOMwJAP9SIJc/1ah1NOO/Wae8+Z7+/Uw0LFxL+2V5mVC2k5b0+vKT35wUtTN6mep",
+        "EBTG9H+9s0GrRFypx7yNXPgUgbArRP3WuPpPbBODKAaqDwVgRtfFav/s6iKS2grz",
+        "2FI9lKiLIeOv8VLQuQjZUNgk5kGtb90pTjBfC1RtK6Mxct50zG+btSvGN4JnGTYd",
+        "6CzvKcB88TPF2bwo9scGUw==",
+      ],
+    ),
+  ).or(Bytes.empty())
+  short_salt = Bytes.from_base64(
+    String.concat(
+      [
+        "Cb/+Ariqi5NrIm2WGBv5YYLOqtRpUdg7mdoiFJdu/Q/RLyZXecNkaLaGns3q0TxN",
+        "aqGlbbg8tULyDZZgmdYcC9xDPsoMQkVGBWr0mK92xoTNWPnXX5o8eqelKMkIoWkb",
+        "TALsA7rpbNwU0VGTnkBRa2VoE+d9fWDgmc5XqWPAKz2Vf2Cj8RS2HAARmsq/XWOY",
+        "fKH7njvmlRjsg5oFChRqh7vvicH253hzjOEj7m4tLe/4XSGh+Kih1qtOh0XVShOQ",
+        "HMFyImo6m12asLak+K3TfoOuGuBtNHUSr3nXENN7shByCk8bDIgaIN7pJd//cuI1",
+        "v9LdxX0TU3dCJkLZQr6MUw==",
+      ],
+    ),
+  ).or(Bytes.empty())
+  assert verify(n, message, sig)
+  assert short_salt.size() == n.size()
+  changed = sig.slice(0, 255).append(
+    Bytes.from_list([sig.get(255).or(0).bit_xor(1)]).or(Bytes.empty()),
+  )
+  assert !verify(n, message, changed)
+  assert !verify(Bytes.hex("7f").append(n.slice(1, n.size())), message, sig)
+  assert !verify(n, message, short_salt)
+  assert !verify(n, Bytes.empty(), sig)
+  assert !verify(n, message, n)
+  assert !verify(n, message, sig.slice(1, sig.size()))
+  assert !verify(n, message, Bytes.hex("00").append(sig))
+  assert !verify(Bytes.hex("00").append(n), message, sig)
+  assert !verify(n.slice(0, n.size() - 1).append(Bytes.hex("02")), message, sig)
+}

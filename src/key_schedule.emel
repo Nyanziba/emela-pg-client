@@ -1,0 +1,60 @@
+# RFC 8446 section 7.1. Only SHA-256, full handshakes and single-block outputs.
+import Std.Bytes.{Bytes}
+import Hash
+
+fn zero() -> Bytes { Bytes.hex("0000000000000000000000000000000000000000000000000000000000000000") }
+
+fn one(n: Int) -> Bytes {
+  Bytes.from_list([n]) match {
+    Some(bytes) -> bytes
+    None        -> panic("invalid HKDF field")
+  }
+}
+
+fn expand(secret: Bytes, name: String, context: Bytes, size: Int) -> Bytes {
+  label = Bytes.encode_utf8("tls13 #{name}")
+  block = Bytes.concat(
+    [
+      Bytes.hex("00"),
+      one(size),
+      one(label.size()),
+      label,
+      one(context.size()),
+      context,
+      Bytes.hex("01"),
+    ],
+  )
+  Hash.hmac_sha256(secret, block).slice(0, size)
+}
+
+fn extract(secret: Bytes, input: Bytes) -> Bytes {
+  salt = expand(secret, "derived", Hash.sha256(Bytes.empty()), 32)
+  Hash.hmac_sha256(salt, input)
+}
+
+pub fn handshake(shared: Bytes) -> Bytes {
+  extract(Hash.hmac_sha256(zero(), zero()), shared)
+}
+
+pub fn master(handshake_secret: Bytes) -> Bytes { extract(handshake_secret, zero()) }
+
+pub fn traffic(secret: Bytes, name: String, transcript: Bytes) -> Bytes {
+  expand(secret, name, Hash.sha256(transcript), 32)
+}
+
+pub fn finished(secret: Bytes, transcript: Bytes) -> Bytes {
+  Hash.hmac_sha256(expand(secret, "finished", Bytes.empty(), 32), Hash.sha256(transcript))
+}
+
+pub fn key_iv(secret: Bytes) -> (Bytes, Bytes) {
+  (expand(secret, "key", Bytes.empty(), 32), expand(secret, "iv", Bytes.empty(), 12))
+}
+
+@test
+fn rfc8448_simple_handshake() {
+  secret = handshake(Bytes.hex("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d"))
+  assert secret == Bytes.hex("1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac")
+  hash = Bytes.hex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
+  assert expand(secret, "c hs traffic", hash, 32)
+    == Bytes.hex("b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")
+}

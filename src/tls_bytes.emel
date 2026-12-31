@@ -1,0 +1,47 @@
+# Network-order TLS vectors. Keep all truncation checks in one place.
+import Std.Bytes.{Bytes}
+import Transport.{TransportError}
+
+pub fn invalid() -> TransportError { TransportError(message: "TLS: malformed message") }
+
+pub fn byte(n: Int) -> Bytes {
+  Bytes.from_list([n]) match {
+    Some(b) -> b
+    None    -> panic("invalid TLS byte")
+  }
+}
+
+pub fn short(n: Int) -> Bytes { byte(n / 256).append(byte(n % 256)) }
+
+pub fn vector(b: Bytes) -> Bytes { short(b.size()).append(b) }
+
+pub fn handshake(tag: Int, b: Bytes) -> Bytes {
+  Bytes.concat([byte(tag), byte(b.size() / 65536), short(b.size() % 65536), b])
+}
+
+pub fn at(b: Bytes, i: Int) -> Int fails TransportError { b.get(i).or_fail(invalid()) }
+
+pub fn u16(b: Bytes, i: Int) -> Int fails TransportError { at(b, i) * 256 + at(b, i + 1) }
+
+pub fn u24(b: Bytes, i: Int) -> Int fails TransportError {
+  at(b, i) * 65536 + u16(b, i + 1)
+}
+
+pub fn split(b: Bytes, offset: Int, width: Int) -> (Bytes, Bytes) fails TransportError {
+  length = width match {
+    1 -> at(b, offset)
+    2 -> u16(b, offset)
+    3 -> u24(b, offset)
+    _ -> fail invalid()
+  }
+  start = offset + width
+  end = start + length
+  if end > b.size() { fail invalid() }
+  (b.slice(start, end), b.slice(end, b.size()))
+}
+
+pub fn exact(b: Bytes, start: Int, width: Int) -> Bytes fails TransportError {
+  (value, more) = split(b, start, width)
+  if !more.is_empty() { fail invalid() }
+  value
+}

@@ -1,0 +1,244 @@
+# TLS 1.3, X25519/P-256, TLS_CHACHA20_POLY1305_SHA256 and rsa_pss_rsae_sha256.
+# One complete, server-authenticated handshake. No PSK, retries or 0-RTT.
+import Std.Bytes.{Bytes}
+import Std.Random.{Random, SystemRandom}
+import Transport.{Channel, TransportError}
+import TlsBytes.{byte, at, u16, u24, short, vector, handshake, exact, split, invalid}
+import TlsRecord.{Traffic}
+import Pinned.{Pin}
+import KeySchedule
+import Montgomery
+import Secp
+import Hash
+import Pss
+
+fn random_bytes() -> Bytes fails TransportError uses { Random } {
+  rng <- Random
+  Bytes.from_list(List.range(0, 32).map(|_| rng.int().bit_and(255))).or_fail(invalid())
+}
+
+fn extension(id: Int, data: Bytes) -> Bytes { short(id).append(vector(data)) }
+
+fn p256_pair() -> (Bytes, Bytes) fails TransportError uses { Random } {
+  loop generate(left: 8) {
+    if left == 0 { fail TransportError(message: "TLS: failed to generate P-256 key") }
+    scalar = random_bytes()
+    Secp.public_key(scalar) match {
+      None        -> generate(left - 1)
+      Some(point) -> (scalar, point)
+    }
+  }
+}
+
+fn hello(host: String, random: Bytes, key: Bytes, p256: Bytes) -> Bytes {
+  name = Bytes.encode_utf8(host)
+  extensions = Bytes.concat(
+    [
+      extension(0, vector(byte(0).append(vector(name)))),
+      extension(43, Bytes.hex("020304")),
+      extension(10, Bytes.hex("0004001d0017")),
+      extension(13, Bytes.hex("000408040401")),
+      extension(51, vector(Bytes.concat([short(29), vector(key), short(23), vector(p256)]))),
+    ],
+  )
+  handshake(
+    1,
+    Bytes.concat([Bytes.hex("0303"), random, Bytes.hex("00000213030100"), vector(extensions)]),
+  )
+}
+
+fn hello_extensions(message: Bytes) -> Bytes fails TransportError {
+  if at(message, 0) != 2 { fail invalid() }
+  b = exact(message, 1, 3)
+  # Reject HelloRetryRequest, a different cipher, compression or a nonempty session ID.
+  if (
+    b.slice(0, 2) != Bytes.hex("0303")
+      || b.slice(34, 38) != Bytes.hex("00130300")
+      || b.slice(2, 34)
+        == Bytes.hex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+  ) {
+    fail TransportError(message: "TLS: unsupported ServerHello")
+  }
+  exact(b, 38, 2)
+}
+
+fn key_share(value: Bytes) -> Bytes fails TransportError {
+  key = exact(value, 2, 2)
+  u16(value, 0) match {
+    29 where key.size() == 32                    -> key
+    23 where key.size() == 65 && at(key, 0) == 4 -> key
+    _                                            -> fail invalid()
+  }
+}
+
+fn server_key(message: Bytes) -> Bytes fails TransportError {
+  loop parse(rest: hello_extensions(message), version: False, point: Bytes.empty()) {
+    if rest.is_empty() {
+      if !version || point.is_empty() { fail invalid() }
+      point
+    } else {
+      (value, more) = split(rest, 2, 2)
+      u16(rest, 0) match {
+        43 where !version && value == Bytes.hex("0304") -> parse(more, True, point)
+        51 where point.is_empty() -> parse(more, version, key_share(value))
+        _ -> fail TransportError(message: "TLS: invalid ServerHello extension")
+      }
+    }
+  }
+}
+
+fn read_hello() -> Bytes fails TransportError uses { Channel } {
+  loop read(buffer: Bytes.empty()) {
+    (header, data) = TlsRecord.read()
+    if at(header, 0) != 22 || buffer.size() + data.size() > 4096 { fail invalid() }
+    b = buffer.append(data)
+    if b.size() < 4 || b.size() < u24(b, 1) + 4 { read(b) } else { b }
+  }
+}
+
+fn encrypted_extensions(body: Bytes) -> () fails TransportError {
+  loop parse(rest: exact(body, 0, 2), sni: False, groups: False) {
+    if !rest.is_empty() {
+      (value, more) = split(rest, 2, 2)
+      u16(rest, 0) match {
+        0 where !sni && value.is_empty() -> parse(more, True, groups)
+        10 where !groups -> {
+          ids = exact(value, 0, 2)
+          if ids.is_empty() || ids.size() % 2 != 0 { fail invalid() }
+          parse(more, sni, True)
+        }
+        _ -> fail TransportError(message: "TLS: unsupported EncryptedExtensions")
+      }
+    }
+  }
+}
+
+fn certificate(body: Bytes, pin: Pin) -> Bytes fails TransportError {
+  if at(body, 0) != 0 { fail invalid() }
+  entries = exact(body, 1, 3)
+  (leaf, rest) = split(entries, 0, 3)
+  key = Pinned.verify(pin, leaf)
+  # The pin authenticates the leaf directly. Additional certificates confer no trust.
+  loop check(b: rest, count: 1) {
+    (extensions, more) = split(b, 0, 2)
+    if !extensions.is_empty() || count > 8 { fail invalid() }
+    if more.is_empty() {
+      key
+    } else {
+      (cert, next) = split(more, 0, 3)
+      if cert.is_empty() { fail invalid() }
+      check(next, count + 1)
+    }
+  }
+}
+
+fn verify(body: Bytes, modulus: Bytes, transcript: Bytes) -> () fails TransportError {
+  if u16(body, 0) != 0x0804 { fail TransportError(message: "TLS: unsupported signature scheme") }
+  signature = exact(body, 2, 2)
+  prefix = Bytes.from_list(List.range(0, 64).map(|_| 0x20)).or_fail(invalid())
+  context = Bytes.encode_utf8("TLS 1.3, server CertificateVerify\u{0}")
+  signed = Bytes.concat([prefix, context, Hash.sha256(transcript)])
+  if !Pss.verify(modulus, signed, signature) {
+    fail TransportError(message: "TLS: invalid CertificateVerify signature")
+  }
+}
+
+# Reassemble fragmented and coalesced handshake messages independently of record boundaries.
+type Flight(traffic: Traffic, pending: Bytes, transcript: Bytes)
+
+fn message(f: Flight, expected: Int) -> (Flight, Bytes) fails TransportError uses { Channel } {
+  loop collect(t: f.traffic, b: f.pending, count: 0) {
+    if b.size() >= 4 && u24(b, 1) > 131072 {
+      fail TransportError(message: "TLS: handshake too large")
+    }
+    if b.size() >= 4 && b.size() >= 4 + u24(b, 1) {
+      if at(b, 0) != expected { fail TransportError(message: "TLS: unexpected handshake message") }
+      (body, rest) = split(b, 1, 3)
+      transcript = f.transcript.append(b.slice(0, body.size() + 4))
+      (Flight(traffic: t, pending: rest, transcript:), body)
+    } else {
+      if count >= 128 {
+        fail TransportError(message: "TLS: handshake too large")
+      }
+      (next, kind, data) = TlsRecord.receive(t, True)
+      if kind != 22 || data.is_empty() { fail invalid() }
+      collect(next, b.append(data), count + 1)
+    }
+  }
+}
+
+fn server_flight(pin: Pin, secret: Bytes, transcript: Bytes) -> Bytes
+  fails TransportError
+  uses { Channel } {
+  empty = Flight(traffic: TlsRecord.start(secret), pending: Bytes.empty(), transcript:)
+  (extensions, ee) = message(empty, 8)
+  encrypted_extensions(ee)
+  (cert, chain) = message(extensions, 11)
+  modulus = certificate(chain, pin)
+  (signed, proof) = message(cert, 15)
+  verify(proof, modulus, cert.transcript)
+  (done, finished) = message(signed, 20)
+  if (
+    !done.pending.is_empty()
+      || !Hash.constant_time_equal(finished, KeySchedule.finished(secret, signed.transcript))
+  ) {
+    fail TransportError(message: "TLS: invalid server Finished")
+  }
+  done.transcript
+}
+
+## Authenticate the server before releasing either application traffic key to the channel.
+pub fn negotiate(host: String, pin: Pin) -> (Traffic, Traffic)
+  fails TransportError
+  uses { Channel, Io } {
+  raw <- Channel
+  (scalar, random) = with SystemRandom { (random_bytes(), random_bytes()) }
+  (p256_scalar, p256) = with SystemRandom { p256_pair() }
+  client = hello(host, random, Montgomery.public_key(scalar).or_fail(invalid()), p256)
+  raw.write(Bytes.hex("160301").append(vector(client)))
+  server = read_hello()
+  point = server_key(server)
+  # key_share checks both the named group and the corresponding encoded size.
+  secret_input = if point.size() == 32 {
+    Montgomery.shared(scalar, point)
+  } else {
+    Secp.shared(p256_scalar, point)
+  }
+  shared = secret_input.or_fail(TransportError(message: "TLS: invalid key share"))
+  secret = KeySchedule.handshake(shared)
+  transcript = client.append(server)
+  reader = KeySchedule.traffic(secret, "s hs traffic", transcript)
+  writer = KeySchedule.traffic(secret, "c hs traffic", transcript)
+  complete = server_flight(pin, reader, transcript)
+  finished = handshake(20, KeySchedule.finished(writer, complete))
+  (_, packet) = TlsRecord.seal(TlsRecord.start(writer), 22, finished)
+  raw.write(packet)
+  master = KeySchedule.master(secret)
+  (
+    TlsRecord.start(KeySchedule.traffic(master, "c ap traffic", complete)),
+    TlsRecord.start(KeySchedule.traffic(master, "s ap traffic", complete)),
+  )
+}
+
+@test
+fn only_offered_parameters() {
+  point = Bytes.hex("0900000000000000000000000000000000000000000000000000000000000000")
+  version = extension(43, Bytes.hex("0304"))
+  key = extension(51, Bytes.hex("001d0020").append(point))
+  prefix = Bytes.concat([Bytes.hex("0303"), point, Bytes.hex("00130300")])
+  assert server_key(handshake(2, prefix.append(vector(key.append(version))))) == point
+  [
+    key,
+    version,
+    key.append(key).append(version),
+    version.append(version).append(key),
+    key.append(extension(43, Bytes.hex("0303"))),
+    extension(51, Bytes.hex("00170020").append(point)).append(version),
+  ].each(|ext| {
+    rejected = {
+      _ = server_key(handshake(2, prefix.append(vector(ext))))
+      False
+    } escape { TransportError(..) -> True }
+    assert rejected
+  })
+}

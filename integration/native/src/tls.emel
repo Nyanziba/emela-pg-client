@@ -1,0 +1,37 @@
+# Use a single trusted server PEM. The PostgreSQL server itself reports the TLS session.
+import Std.Env.{Env}
+import Std.Process.{Process}
+import Std.FileSystem.{FileSystem}
+import PgNative
+import Smoke
+import PgClient.{Client, PgError}
+import PgClient.Transport.{TransportError}
+import Std.Console.{Console}
+
+fn main() {
+  with Process() {
+    env <- Env
+    fs <- FileSystem
+    console <- Console
+    port = Int.parse(env.get("PGPORT").or("5432"))
+    pem = fs.read_text(
+      env.get("PGSSLROOTCERT").or_fail(TransportError(message: "expected leaf PEM")),
+    )
+    PgNative.tls(env.get("PGHOST").or("localhost"), port, pem, || {
+      PgClient.session(Smoke.credentials(), || {
+        exercise()
+      })
+    })
+    console.print_line(
+      "OK direct Native TLS 1.3, SCRAM, SQL, transactions and 60,000-byte parameter",
+    )
+  }
+}
+
+pub fn exercise() -> () fails PgError uses { Client } {
+  tls = PgClient.query("SELECT version, cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid()", [])
+  assert tls.rows == [[Some("TLSv1.3"), Some("TLS_CHACHA20_POLY1305_SHA256")]]
+  Smoke.exercise(True)
+  large = List.range(0, 20000).map(|_| "猫").join("")
+  assert PgClient.query("SELECT $1::text", [Some(large)]).rows == [[Some(large)]]
+}

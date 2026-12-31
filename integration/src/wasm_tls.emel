@@ -1,0 +1,16 @@
+# The guest runs TLS and PostgreSQL over the loopback host's byte stream.
+import Std.FileSystem.{FileSystem}
+import Std.Process.{Process}
+import PgClient.Bridge
+import PgClient.Tls
+import Lib
+
+fn main() {
+  with Process() {
+    Bridge.guest(|| {
+      fs <- FileSystem
+      pem = fs.read_text("server.crt")
+      Tls.upgrade("localhost", pem, || Lib.run(True))
+    })
+  }
+}

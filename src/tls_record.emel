@@ -1,0 +1,109 @@
+# RFC 8446 section 5. A key, IV and record number are always advanced together.
+import Std.Bytes.{Bytes}
+import Transport.{Channel, TransportError}
+import KeySchedule
+import Chacha
+import TlsBytes.{at, u16, byte, short, invalid}
+
+pub opaque type Traffic(key: Bytes, iv: Bytes, number: Int)
+
+pub fn start(secret: Bytes) -> Traffic {
+  (key, iv) = KeySchedule.key_iv(secret)
+  Traffic(key:, iv:, number: 0)
+}
+
+# Stay within positive Int range, never wrap the nonce counter.
+fn advance(t: Traffic) -> Traffic fails TransportError {
+  if t.number >= 2147483647 { fail TransportError(message: "TLS: traffic key exhausted") }
+  Traffic(number: t.number + 1, ..t)
+}
+
+fn nonce(t: Traffic) -> Bytes fails TransportError {
+  tail = List.range(0, 4).map(|i| {
+    n = t.number.shift_right_unsigned((3 - i) * 8).bit_and(255)
+    Int.bit_xor(n, at(t.iv, i + 8))
+  })
+  t.iv.slice(0, 8).append(Bytes.from_list(tail).or_fail(invalid()))
+}
+
+pub fn seal(t: Traffic, kind: Int, data: Bytes) -> (Traffic, Bytes) fails TransportError {
+  if data.size() > 16384 { fail invalid() }
+  next = advance(t)
+  header = Bytes.hex("170303").append(short(data.size() + 17))
+  encrypted = Chacha.seal(t.key, nonce(t), header, data.append(byte(kind))).or_fail(invalid())
+  (next, header.append(encrypted))
+}
+
+fn unseal(t: Traffic, header: Bytes, body: Bytes) -> (Traffic, Int, Bytes) fails TransportError {
+  next = advance(t)
+  plain = Chacha.open(t.key, nonce(t), header, body).or_fail(
+    TransportError(message: "TLS: record authentication failed"),
+  )
+  if plain.size() > 16385 { fail invalid() }
+  loop strip(i: plain.size() - 1) {
+    if i < 0 { fail invalid() }
+    kind = at(plain, i)
+    if kind == 0 { strip(i - 1) } else { (next, kind, plain.slice(0, i)) }
+  }
+}
+
+# Read at most a single bounded record from the raw channel.
+pub fn read() -> (Bytes, Bytes) fails TransportError uses { Channel } {
+  raw <- Channel
+  header = raw.read_exact(5)
+  kind = at(header, 0)
+  n = u16(header, 3)
+  if n == 0 || n > (if kind == 23 { 16640 } else { 16384 }) {
+    fail TransportError(message: "TLS: invalid record length")
+  }
+  if u16(header, 1) != 0x0303 { fail invalid() }
+  body = raw.read_exact(n)
+  if kind == 21 { fail TransportError(message: "TLS: peer alert #{at(body, 1)}") }
+  (header, body)
+}
+
+pub fn receive(t: Traffic, handshake: Bool) -> (Traffic, Int, Bytes)
+  fails TransportError
+  uses { Channel } {
+  loop next(skipped: 0) {
+    (header, body) = read()
+    kind = at(header, 0)
+    if handshake && kind == 20 && body == Bytes.hex("01") && skipped < 4 {
+      next(skipped + 1)
+    } else {
+      if kind != 23 { fail TransportError(message: "TLS: expected encrypted record") }
+      (traffic, tag, data) = unseal(t, header, body)
+      if tag == 21 {
+        if data == Bytes.hex("0100") { fail TransportError(message: "TLS: peer closed") }
+        fail TransportError(message: "TLS: peer alert #{at(data, 1)}")
+      }
+      (traffic, tag, data)
+    }
+  }
+}
+
+@test
+fn record_authentication_and_sequence() {
+  first = start(Bytes.hex("0000000000000000000000000000000000000000000000000000000000000000"))
+  data = Bytes.hex("ff0000")
+  (second, sealed) = seal(first, 23, data)
+  header = sealed.slice(0, 5)
+  body = sealed.slice(5, sealed.size())
+  (_, kind, content) = unseal(first, header, body)
+  assert kind == 23 && content == data
+  rejected = {
+    _ = unseal(second, header, body)
+    False
+  } escape { TransportError(..) -> True }
+  assert rejected
+  modified = {
+    _ = unseal(first, Bytes.hex("1703030013"), body)
+    False
+  } escape { TransportError(..) -> True }
+  assert modified
+  exhausted = {
+    _ = seal(Traffic(number: 2147483647, ..first), 23, data)
+    False
+  } escape { TransportError(..) -> True }
+  assert exhausted
+}
