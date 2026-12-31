@@ -1,0 +1,52 @@
+{
+  "PgClient.connect": {
+    "tags": ["接続", "PostgreSQL", "TLS", "SSL", "証明書", "SCRAM"],
+    "note": "ホスト名と証明書を検証し、SCRAM-SHA-256 認証後に本体を実行する。JS の Std.Tcp 用。",
+    "call": "PgClient.connect(host, port, SystemRoots, login, || PgClient.query(\"SELECT 1\", []))",
+    "extra": ["Std.Tcp.{SystemRoots}"]
+  },
+  "PgClient.session": {
+    "tags": ["認証", "接続", "session", "SCRAM", "Channel"],
+    "note": "開いた直後の Channel で認証し、コールバックに Client を提供する。",
+    "call": "PgClient.session(login, || PgClient.query(\"SELECT 1\", []))"
+  },
+  "PgClient.query": {
+    "tags": ["検索", "取得", "SELECT", "プレースホルダ", "bind", "パラメータ", "NULL"],
+    "note": "SQL に値を埋め込まず、$1 から順に渡す。None は NULL、Some(\"\") は空文字。結果は列順を保つ。",
+    "call": "PgClient.query(\"SELECT $1::text AS title\", [Some(\"猫\")])"
+  },
+  "PgClient.execute": {
+    "tags": ["更新", "削除", "追加", "行数", "INSERT", "UPDATE", "DELETE"],
+    "note": "CommandComplete の末尾の件数を返す。件数のない DDL は 0。",
+    "call": "PgClient.execute(\"UPDATE notes SET title = $1 WHERE id = $2\", [Some(title), Some(id)])"
+  },
+  "PgClient.transaction": {
+    "tags": ["トランザクション", "ロールバック", "コミット", "commit", "rollback"],
+    "note": "正常終了で COMMIT、失敗で ROLLBACK。ネストは不可。内部で BEGIN/COMMIT を発行しない。",
+    "call": "PgClient.transaction(|| PgClient.execute(\"DELETE FROM notes WHERE id = $1\", [Some(id)]))"
+  },
+  "PgClient.Transport.local": {
+    "tags": ["ローカル", "開発", "平文", "loopback"],
+    "note": "JS から 127.0.0.1 だけに平文接続する。Native の場合は PgNative.local を使う。"
+  },
+  "PgClient.Bridge.guest": {
+    "tags": ["Wasm", "Native", "WASI", "host", "ホスト"],
+    "note": "専用の非公開ディレクトリを介して Emela の TLS ホストにバイト列を渡す。1セッション専用。"
+  },
+  "PgClient.Wire.row": {
+    "tags": ["行", "デコード", "NULL", "空文字", "DataRow"],
+    "note": "テキスト形式の DataRow 本文を列数と照合する。",
+    "using": ["WireError"],
+    "extra": ["Std.Bytes.{Bytes}"],
+    "example": "Wire.row(Bytes.hex(\"0002ffffffff00000000\"), 2) == [None, Some(\"\")]",
+    "failure": ["Wire.row(Bytes.hex(\"0001ffffffff\"), 2)", "WireError(..)"]
+  },
+  "PgClient.Wire.server_error": {
+    "tags": ["SQLSTATE", "エラー", "重複", "ErrorResponse"],
+    "note": "エラーのコードと主メッセージを取り出す。",
+    "using": ["WireError"],
+    "extra": ["Std.Bytes.{Bytes}"],
+    "example": "Wire.server_error(Bytes.hex(\"433233353035004d6475700000\")) == (\"23505\", \"dup\")",
+    "failure": ["Wire.server_error(Bytes.hex(\"00\"))", "WireError(..)"]
+  }
+}

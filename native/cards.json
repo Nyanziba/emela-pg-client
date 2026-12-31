@@ -1,0 +1,8 @@
+{
+  "PgNative.local": {
+    "tags": ["Native", "ループバック", "ローカル", "TCP", "接続"],
+    "note": "x/tcp で 127.0.0.1 に平文で接続する。スコープを抜けるとソケットを閉じる。",
+    "call": "PgNative.local(port, || PgClient.session(login, body))",
+    "extra": ["PgClient"]
+  }
+}

@@ -1,0 +1,343 @@
+# One session per Channel. PostgreSQL version 3, SCRAM-SHA-256, text formats.
+import Std.Bytes.{Bytes}
+import Std.Exit.{Success, Failure}
+import Std.Random.{Random}
+import Std.State.{State}
+import Std.Tcp.{Tcp, Roots}
+import Transport.{Channel, TransportError}
+import Scram.{ScramError}
+import Wire.{WireError}
+
+## Credentials are used only at startup. No Show instance.
+pub type Login(user: String, database: String, password: String)
+
+## SQLSTATE is populated only for an ErrorResponse from PostgreSQL.
+pub error PgError(code: Option[String], message: String) derive Show
+
+pub type QueryResult(columns: List[String], rows: List[List[Option[String]]], command: String)
+  derive Eq, Show
+
+pub enum Status {
+  Idle
+  InTransaction
+  Aborted
+  Unavailable
+} derive Eq, Show
+
+pub effect Client {
+  suspend fn query(sql: String, params: List[Option[String]]) -> QueryResult fails PgError
+  fn status() -> Status
+}
+
+fn problem(message: String) -> PgError { PgError(code: None, message:) }
+
+# One backend message. The 4-byte length counts itself, but not the tag.
+fn receive() -> (Int, Bytes) fails PgError uses { Channel } {
+  channel <- Channel
+  {
+    header = channel.read_exact(5)
+    size = Wire.integer(header, 1)
+    if size < 4 || size > 16777220 { fail problem("invalid frame length or body over 16 MiB") }
+    (header.get(0).or_fail(problem("no message type")), channel.read_exact(size - 4))
+  } escape {
+    WireError(message:)      -> fail problem(message)
+    TransportError(message:) -> fail problem(message)
+  }
+}
+
+fn send(data: Bytes) -> () fails PgError uses { Channel } {
+  channel <- Channel
+  channel.write(data) escape { TransportError(message:) -> fail problem(message) }
+}
+
+fn from_server(data: Bytes) -> PgError fails PgError {
+  (code, message) = Wire.server_error(data) escape { WireError(message:) -> fail problem(message) }
+  PgError(code: Some(code), message:)
+}
+
+fn ready(data: Bytes) -> Status fails PgError {
+  if data.size() != 1 { fail problem("invalid ReadyForQuery length") }
+  data.to_list() match {
+    [73] -> Idle
+    [84] -> InTransaction
+    [69] -> Aborted
+    _    -> fail problem("invalid ReadyForQuery")
+  }
+}
+
+# The final verifier must be checked before AuthenticationOk is accepted.
+fn auth_message(expected: Int) -> Bytes fails PgError uses { Channel } {
+  loop next() {
+    (tag, data) = receive()
+    tag match {
+      69 -> fail from_server(data)
+      78 -> next()
+      82 -> {
+        code = Wire.integer(data, 0) escape { WireError(message:) -> fail problem(message) }
+        if code != expected {
+          fail problem("expected authentication #{expected}, received #{code}")
+        }
+        data.slice(4, data.size())
+      }
+      _  -> fail problem("unexpected authentication message #{tag}")
+    }
+  }
+}
+
+fn utf8(data: Bytes) -> String fails PgError {
+  data.decode_utf8().or_fail(problem("invalid UTF-8 in authentication"))
+}
+
+fn authenticate(password: String) -> () fails PgError uses { Channel, Random } {
+  mechanisms = utf8(auth_message(10))
+  if (
+    !mechanisms.ends_with("\u{0}\u{0}") || !mechanisms.split("\u{0}").any(|m| m == "SCRAM-SHA-256")
+  ) {
+    fail problem("server did not offer SCRAM-SHA-256")
+  }
+  nonce = Scram.nonce()
+  first = Bytes.encode_utf8(Scram.first(nonce))
+  offer = Bytes.concat([Bytes.encode_utf8("SCRAM-SHA-256\u{0}"), Wire.i32(first.size()), first])
+  send(Wire.frame(112, offer))
+  challenge = utf8(auth_message(11))
+  (reply, expected) = Scram.respond(password, nonce, challenge) escape {
+    ScramError(message:) -> fail problem(message)
+  }
+  send(Wire.frame(112, Bytes.encode_utf8(reply)))
+  Scram.verify(expected, utf8(auth_message(12))) escape {
+    ScramError(message:) -> fail problem(message)
+  }
+  if !auth_message(0).is_empty() { fail problem("invalid AuthenticationOk") }
+}
+
+fn login_start(login: Login) -> () fails PgError uses { Channel, Random } {
+  start = Wire.startup(login.user, login.database) escape {
+    WireError(message:) -> fail problem(message)
+  }
+  send(start)
+  authenticate(login.password)
+  loop next() {
+    (tag, data) = receive()
+    tag match {
+      69 -> fail from_server(data)
+      _ where tag == 83 || tag == 75 || tag == 78 -> next()
+      90 -> if ready(data) == Idle { () } else { fail problem("session is not idle") }
+      _  -> fail problem("unexpected startup message #{tag}")
+    }
+  }
+}
+
+enum Phase {
+  Parse
+  Bind
+  Describe
+  Rows
+  NoRows
+  Done
+  Rejected(PgError)
+}
+
+# A statement uses Parse, Bind, Describe (portal), Execute and Sync, in order.
+# On an error the server ignores the remaining commands until Sync.
+fn collect(state: use State[Status]) -> QueryResult fails PgError | WireError uses { Channel } {
+  loop next(phase: Parse, names: [], rows: [], command: "") {
+    (tag, data) = receive()
+    (tag, phase) match {
+      # NoticeResponse, ParameterStatus and NotificationResponse are asynchronous.
+      (_, _) where tag == 78 || tag == 83 || tag == 65 -> next(phase, names, rows, command)
+      (90, Rejected(err)) -> {
+        state.set(ready(data))
+        fail err
+      }
+      (_, Rejected(_)) -> fail problem("expected ReadyForQuery after ErrorResponse")
+      (69, _)          -> next(Rejected(from_server(data)), [], [], "")
+      (49, Parse) where data.is_empty() -> next(Bind, [], [], "")
+      (50, Bind) where data.is_empty() -> next(Describe, [], [], "")
+      (110, Describe) where data.is_empty() -> next(NoRows, [], [], "")
+      (84, Describe)   -> next(Rows, Wire.columns(data), [], "")
+      (68, Rows)       -> next(Rows, names, [Wire.row(data, names.length()), ..rows], "")
+      (67, Rows)       -> next(Done, names, rows, Wire.command(data))
+      (67, NoRows)     -> next(Done, [], [], Wire.command(data))
+      (73, NoRows) where data.is_empty() -> next(Done, [], [], "")
+      (90, Done) -> {
+        state.set(ready(data))
+        QueryResult(columns: names, rows: rows.reverse(), command:)
+      }
+      _                -> fail problem("unexpected PostgreSQL response #{tag}")
+    }
+  }
+}
+
+dyn handler Session() -> Client {
+  with channel = Channel, state = State(Idle) {
+    provide {
+      fn status() { state.get() }
+      fn query(sql, params) {
+        if state.get() == Unavailable { fail problem("connection is busy or out of sync") }
+        with Channel by channel {
+          packet = Wire.query(sql, params) escape { WireError(message:) -> fail problem(message) }
+          state.set(Unavailable)
+          send(packet)
+          collect(state) escape { WireError(message:) -> fail problem(message) }
+        }
+      }
+    }
+  }
+}
+
+## Open one TLS session with full certificate and host-name checks.
+## Pass SystemRoots or Pem from Std.Tcp. Requires a TLS-capable Tcp handler.
+pub fn connect[A, E, R](
+  host: String,
+  port: Int,
+  roots: Roots,
+  login: Login,
+  body: fn() -> A fails E uses { Client, R },
+) -> A fails PgError | TransportError | E uses { Tcp, Random, R } {
+  Transport.tls(host, port, roots, || session(login, body))
+}
+
+## Authenticate on a fresh channel. Its owner closes it when the callback exits.
+pub fn session[A, E, R](login: Login, body: fn() -> A fails E uses { Client, R }) -> A
+  fails PgError | E
+  uses { Channel, Random, R } {
+  login_start(login)
+  with Session() {
+    client <- Client
+    result = Exit.attempt(body)
+    if client.status() != Unavailable {
+      send(Wire.frame(88, Bytes.empty())) escape { PgError(..) -> () }
+    }
+    result match {
+      Success(value) -> value
+      Failure(cause) -> cause.raise()
+    }
+  }
+}
+
+## Execute a single parameterized statement. Parameters are numbered from $1.
+pub fn query(sql: String, params: List[Option[String]]) -> QueryResult
+  fails PgError
+  uses { Client } {
+  client <- Client
+  client.query(sql, params)
+}
+
+## Return the row count from the command tag, including INSERT's final field.
+pub fn execute(sql: String, params: List[Option[String]]) -> Int fails PgError uses { Client } {
+  command = query(sql, params).command
+  command.split(" ").last() match {
+    Some(n) where n != "" && n.code_points().all(|c| c >= 48 && c <= 57) -> {
+      Int.parse(n) escape { ParseError(..) -> fail problem("affected row count exceeds Int") }
+    }
+    _ -> 0
+  }
+}
+
+## The callback must not issue transaction control statements. Nested calls fail.
+pub fn transaction[A, E, R](body: fn() -> A fails E uses { Client, R }) -> A
+  fails PgError | E
+  uses { Client, R } {
+  client <- Client
+  if client.status() != Idle { fail problem("transaction requires an idle connection") }
+  _ = query("BEGIN", [])
+  Exit.attempt(body) match {
+    Success(value) -> {
+      if client.status() == Aborted {
+        _ = query("ROLLBACK", [])
+        fail problem("transaction aborted by an earlier statement")
+      }
+      if client.status() != InTransaction { fail problem("transaction is no longer active") }
+      result = query("COMMIT", [])
+      if result.command != "COMMIT" { fail problem("transaction did not commit") }
+      value
+    }
+    Failure(cause) -> {
+      if client.status() == InTransaction || client.status() == Aborted {
+        _ = query("ROLLBACK", [])
+      }
+      cause.raise()
+    }
+  }
+}
+
+# Deterministic backend streams exercise failure states that a real server
+# cannot be expected to produce. No network or password is involved.
+dyn handler Replay(input: Bytes) -> Channel {
+  with remaining = State(input) {
+    provide {
+      fn write(_) { () }
+      fn read_exact(n) {
+        data = remaining.get()
+        if n > data.size() { fail TransportError(message: "truncated test input") }
+        remaining.set(data.slice(n, data.size()))
+        data.slice(0, n)
+      }
+    }
+  }
+}
+
+@test
+fn an_invalid_frame_stops_further_queries() {
+  with Replay(input: Bytes.hex("4401000005")), Session() {
+    client <- Client
+    result = query("select 1", []) escape {
+      PgError(message:, ..) -> {
+        assert message.contains("16 MiB")
+        QueryResult(columns: [], rows: [], command: "rejected")
+      }
+    }
+    assert result.command == "rejected"
+    assert client.status() == Unavailable
+    blocked = execute("select 2", []) escape {
+      PgError(message:, ..) -> if message.contains("out of sync") { -1 } else { 0 }
+    }
+    assert blocked == -1
+  }
+}
+
+@test
+fn malformed_order_must_not_look_like_an_update() {
+  # CommandComplete followed by ReadyForQuery, but neither ParseComplete nor BindComplete.
+  data = Bytes.concat(
+    [Wire.frame(67, Bytes.encode_utf8("UPDATE 1\u{0}")), Bytes.hex("5a0000000549")],
+  )
+  with Replay(input: data), Session() {
+    client <- Client
+    count = execute("UPDATE table1 SET v = 1", []) escape { PgError(..) -> -1 }
+    assert count == -1
+    assert client.status() == Unavailable
+  }
+}
+
+@test
+fn no_authentication_downgrade() {
+  # Sending AuthenticationOk without exchanging and verifying SCRAM messages is not enough.
+  with Replay(input: Bytes.hex("520000000800000000")) {
+    refused = Some(auth_message(10)) escape { PgError(..) -> None }
+    assert refused == None
+  }
+}
+
+@test
+fn complete_statement_error_is_recoverable() {
+  error_data = Bytes.encode_utf8("C42601\u{0}Msyntax error\u{0}\u{0}")
+  sync = Bytes.hex("5a0000000549")
+  data = Bytes.concat(
+    [
+      Wire.frame(69, error_data),
+      sync,
+      Bytes.hex("310000000432000000046e00000004"),
+      Wire.frame(67, Bytes.encode_utf8("UPDATE 7\u{0}")),
+      sync,
+    ],
+  )
+  with Replay(input: data), Session() {
+    client <- Client
+    failure = execute("broken", []) escape { PgError(code: Some("42601"), ..) -> -1 }
+    assert failure == -1
+    assert client.status() == Idle
+    assert execute("UPDATE table1 SET v=1", []) == 7
+    assert client.status() == Idle
+  }
+}

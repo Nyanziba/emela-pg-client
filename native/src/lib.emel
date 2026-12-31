@@ -1,0 +1,102 @@
+# Plaintext PostgreSQL for a server bound to the local machine.
+import Std.Bytes.{Bytes}
+import Std.Task.{Task, Tasks}
+import PgClient.Transport.{Channel, TransportError}
+import Tcp
+import Tcp.{Connection, ConnectionClosed, ConnectionRefused, SystemTcp, TcpFailure, TcpStream}
+
+dyn handler Socket(conn: Connection) -> Channel {
+  with tcp = TcpStream {
+    provide {
+      fn write(data) {
+        tcp.write(conn, data) escape {
+          ConnectionClosed(..) -> fail TransportError(message: "connection closed while writing")
+          TcpFailure(message:) -> fail TransportError(message:)
+        }
+      }
+
+      fn read_exact(n) {
+        if n < 0 { fail TransportError(message: "negative read length") }
+        # x/tcp 0.1.1 still requires a positive count.
+        if n == 0 {
+          Bytes.empty()
+        } else {
+          read = with TcpStream by tcp { Tcp.read_exact(conn, n) } escape {
+            ConnectionClosed(..) -> fail TransportError(message: "connection closed during read")
+            TcpFailure(message:) -> fail TransportError(message:)
+          }
+          read.or_fail(TransportError(message: "unexpected EOF from PostgreSQL"))
+        }
+      }
+    }
+  }
+}
+
+## Open a single unencrypted connection to 127.0.0.1. The scope owns the
+## socket, so failure or cancellation of the callback also closes it.
+pub fn local[A, E, R](port: Int, body: fn() -> A fails E uses { Channel, R }) -> A
+  fails TransportError | E
+  uses { Async, Io, ProcessHost, R } {
+  with SystemTcp() {
+    conn = Tcp.connect("127.0.0.1", port) escape {
+      ConnectionRefused(..) -> fail TransportError(
+        message: "connection refused on 127.0.0.1:#{port}",
+      )
+      TcpFailure(message:) -> fail TransportError(message:)
+      _                    -> fail TransportError(message: "cannot connect to 127.0.0.1:#{port}")
+    }
+    with Socket(conn:) { body() }
+  }
+}
+
+@test
+fn loopback_reads_and_propagates_callback_failure() {
+  with SystemTcp() {
+    Tcp.with_listener("127.0.0.1", 0, Tcp.options(), |listener| {
+      port = listener.address().port
+      _ = Task.both(
+        || {
+          peer = listener.accept().or_fail(TransportError(message: "listener stopped"))
+          assert peer.read_exact(2) == Some(Bytes.hex("00ff"))
+          peer.write(Bytes.hex("ff00"))
+          peer.finish()
+          assert peer.read(1) == None
+        },
+        || {
+          result = local(port, || {
+            channel <- Channel
+            assert channel.read_exact(0).is_empty()
+            channel.write(Bytes.hex("00ff"))
+            assert channel.read_exact(2) == Bytes.hex("ff00")
+            eof = Some(channel.read_exact(1)) escape { TransportError(..) -> None }
+            assert eof == None
+            fail TcpFailure(message: "from callback")
+          }) escape { TcpFailure(message:) -> message }
+          assert result == "from callback"
+        },
+      )
+    })
+  }
+}
+
+@test
+fn interruption_closes_a_pending_read() {
+  with SystemTcp() {
+    Tcp.with_listener("127.0.0.1", 0, Tcp.options(), |listener| {
+      port = listener.address().port
+      peer = with tasks = Tasks() {
+        _ = tasks.start(
+          || local(port, || {
+            channel <- Channel
+            channel.write(Bytes.hex("01"))
+            _ = channel.read_exact(1)
+          }),
+        )
+        server = listener.accept().or_fail(TransportError(message: "listener stopped"))
+        assert server.read_exact(1) == Some(Bytes.hex("01"))
+        server
+      }
+      assert peer.read(1) == None
+    })
+  }
+}

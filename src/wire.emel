@@ -1,0 +1,296 @@
+# PostgreSQL protocol 3.0. All offsets and lengths are in bytes.
+import Std.Bytes.{Bytes}
+
+pub error WireError(message: String) derive Show
+
+fn bytes(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) match {
+    Some(b) -> b
+    None    -> panic("invalid protocol byte")
+  }
+}
+
+## A signed 32-bit integer in network byte order.
+pub fn i32(n: Int) -> Bytes {
+  bytes(
+    [
+      n.shift_right_unsigned(24),
+      n.shift_right(16).bit_and(255),
+      n.shift_right(8).bit_and(255),
+      n.bit_and(255),
+    ],
+  )
+}
+
+fn byte(b: Bytes, offset: Int) -> Int fails WireError {
+  b.get(offset).or_fail(WireError(message: "truncated message"))
+}
+
+fn u16(b: Bytes, offset: Int) -> Int fails WireError {
+  byte(b, offset) * 256 + byte(b, offset + 1)
+}
+
+## Read a signed 32-bit length or code.
+pub fn integer(b: Bytes, offset: Int) -> Int fails WireError {
+  if offset < 0 || offset > b.size() - 4 {
+    fail WireError(message: "truncated integer")
+  }
+  u16(b, offset).shift_left(16).bit_or(u16(b, offset + 2))
+}
+
+## The frame length includes its own four bytes and excludes the one-byte tag.
+pub fn frame(tag: Int, body: Bytes) -> Bytes {
+  Bytes.concat([bytes([tag]), i32(body.size() + 4), body])
+}
+
+fn text(value: String) -> Bytes fails WireError {
+  if value.contains("\u{0}") { fail WireError(message: "NUL in text") }
+  Bytes.encode_utf8(value)
+}
+
+## StartupMessage has no tag. Protocol 3.0 is supported by both older and newer servers.
+pub fn startup(user: String, database: String) -> Bytes fails WireError {
+  if user == "" { fail WireError(message: "empty user") }
+  # Of the 10000 bytes allowed by PostgreSQL, the version and fixed strings use 42.
+  if user.byte_size() > 10000 - 42 - database.byte_size() {
+    fail WireError(message: "startup message too large")
+  }
+  body = Bytes.concat(
+    [
+      i32(0x00030000),
+      Bytes.encode_utf8("user\u{0}"),
+      text(user),
+      Bytes.encode_utf8("\u{0}database\u{0}"),
+      text(database),
+      Bytes.encode_utf8("\u{0}client_encoding\u{0}UTF8\u{0}\u{0}"),
+    ],
+  )
+  i32(body.size() + 4).append(body)
+}
+
+fn parameter(value: Option[String]) -> Bytes fails WireError {
+  value match {
+    None -> i32(-1)
+    Some(s) -> {
+      b = text(s)
+      i32(b.size()).append(b)
+    }
+  }
+}
+
+## One extended-query cycle on the unnamed statement and portal. All formats are text.
+pub fn query(sql: String, params: List[Option[String]]) -> Bytes fails WireError {
+  count = params.length()
+  if count > 65535 { fail WireError(message: "too many parameters") }
+  # Bound the complete buffer before allocating or adding variable-length fields.
+  # The five frames have a combined overhead of 9 + 13 + 7 + 10 + 5.
+  _ = params.fold(from: 44 + count * 4, f: |size, p| {
+    size.checked_add(p.map(String.byte_size).or(0)).or_fail(WireError(message: "query too large"))
+  }).checked_add(sql.byte_size()).or_fail(WireError(message: "query too large"))
+  parse = Bytes.concat([Bytes.hex("00"), text(sql), Bytes.hex("000000")])
+  bind = Bytes.concat(
+    [
+      Bytes.hex("00000000"),
+      bytes([count / 256, count % 256]),
+      Bytes.concat(params.map(parameter)),
+      Bytes.hex("0000"),
+    ],
+  )
+  Bytes.concat(
+    [
+      frame(0x50, parse),
+      frame(0x42, bind),
+      frame(0x44, Bytes.hex("5000")),
+      frame(0x45, Bytes.hex("0000000000")),
+      frame(0x53, Bytes.empty()),
+    ],
+  )
+}
+
+fn decode(b: Bytes, start: Int, end: Int) -> String fails WireError {
+  b.slice(start, end).decode_utf8().or_fail(WireError(message: "invalid UTF-8"))
+}
+
+fn string_at(b: Bytes, start: Int) -> (String, Int) fails WireError {
+  loop scan(i: start) {
+    if byte(b, i) == 0 { (decode(b, start, i), i + 1) } else { scan(i + 1) }
+  }
+}
+
+fn finish(b: Bytes, offset: Int) -> () fails WireError {
+  if offset != b.size() { fail WireError(message: "trailing data") }
+}
+
+## Column names in portal order, including duplicates.
+pub fn columns(body: Bytes) -> List[String] fails WireError {
+  loop fields(left: u16(body, 0), pos: 2, names: []) {
+    if left == 0 {
+      finish(body, pos)
+      names.reverse()
+    } else {
+      (name, at) = string_at(body, pos)
+      # Each name is followed by 18 bytes of metadata, ending with the format code.
+      if body.size() - at < 18 { fail WireError(message: "truncated field description") }
+      if u16(body, at + 16) != 0 { fail WireError(message: "expected text column") }
+      fields(left - 1, at + 18, [name, ..names])
+    }
+  }
+}
+
+## One DataRow of the width announced in RowDescription. -1 is NULL, 0 is empty text.
+pub fn row(body: Bytes, count: Int) -> List[Option[String]] fails WireError {
+  if u16(body, 0) != count { fail WireError(message: "unexpected column count") }
+  loop fields(left: count, pos: 2, values: []) {
+    if left == 0 {
+      finish(body, pos)
+      values.reverse()
+    } else {
+      size = integer(body, pos)
+      start = pos + 4
+      if size == -1 {
+        fields(left - 1, start, [None, ..values])
+      } else {
+        if size < 0 || size > body.size() - start {
+          fail WireError(message: "invalid field length")
+        }
+        end = start + size
+        value = decode(body, start, end)
+        if value.contains("\u{0}") { fail WireError(message: "NUL in text field") }
+        fields(left - 1, end, [Some(value), ..values])
+      }
+    }
+  }
+}
+
+fn sqlstate(code: Option[String]) -> String fails WireError {
+  state = code.or_fail(WireError(message: "missing SQLSTATE"))
+  if (
+    state.byte_size() != 5
+      || !state.code_points().all(|c| (c >= 48 && c <= 57) || (c >= 65 && c <= 90))
+  ) {
+    fail WireError(message: "invalid SQLSTATE")
+  }
+  state
+}
+
+## SQLSTATE and primary error text. Additional fields may occur in any order.
+pub fn server_error(body: Bytes) -> (String, String) fails WireError {
+  loop fields(pos: 0, code: None, message: None) {
+    tag = byte(body, pos)
+    if tag == 0 {
+      finish(body, pos + 1)
+      state = sqlstate(code)
+      (state, message.or_fail(WireError(message: "missing error message")))
+    } else {
+      (value, next) = string_at(body, pos + 1)
+      tag match {
+        0x43 where code.is_some()    -> fail WireError(message: "duplicate SQLSTATE")
+        0x4d where message.is_some() -> fail WireError(message: "duplicate error message")
+        0x43                         -> fields(next, Some(value), message)
+        0x4d                         -> fields(next, code, Some(value))
+        _                            -> fields(next, code, message)
+      }
+    }
+  }
+}
+
+## The CommandComplete tag without its terminating NUL.
+pub fn command(body: Bytes) -> String fails WireError {
+  (value, end) = string_at(body, 0)
+  finish(body, end)
+  value
+}
+
+@test
+fn lengths_are_signed_big_endian() {
+  assert i32(-1) == Bytes.hex("ffffffff")
+  assert i32(0x12345678) == Bytes.hex("12345678")
+  assert integer(Bytes.hex("0080000000"), 1) == -2147483647 - 1
+  assert integer(Bytes.hex("7fffffff"), 0) == 2147483647
+  assert integer(Bytes.hex("fffffffe"), 0) == -2
+  assert rejected(|| integer(Bytes.hex("000102"), 0))
+  assert rejected(|| integer(Bytes.hex("00010203"), -1))
+  assert rejected(|| integer(Bytes.hex("00010203"), 2147483647))
+}
+
+@test
+fn startup_has_no_tag_and_selects_utf8() {
+  assert startup("u", "d")
+    == Bytes.concat(
+      [
+        Bytes.hex("0000003000030000"),
+        Bytes.encode_utf8("user\u{0}u\u{0}database\u{0}d\u{0}client_encoding\u{0}UTF8\u{0}\u{0}"),
+      ],
+    )
+}
+
+@test
+fn extended_query_binds_utf8_null_and_empty() {
+  assert query("select $1, $2, $3", [Some("雪"), None, Some("")])
+    == Bytes.concat(
+      [
+        Bytes.hex("500000001900"),
+        Bytes.encode_utf8("select $1, $2, $3"),
+        Bytes.hex("000000"),
+        Bytes.hex("420000001b00000000000300000003e99baaffffffff000000000000"),
+        Bytes.hex("44000000065000450000000900000000005300000004"),
+      ],
+    )
+}
+
+@test
+fn invalid_client_input_is_rejected_before_sending() {
+  assert rejected(|| startup("", "d"))
+  assert rejected(|| startup("u", List.range(0, 5000).map(|_| "雪").join("")))
+  assert rejected(|| startup("u\u{0}x", "d"))
+  assert rejected(|| startup("u", "d\u{0}x"))
+  assert rejected(|| query("select\u{0}x", []))
+  assert rejected(|| query("select $1", [Some("a\u{0}b")]))
+  assert rejected(|| query("select 1", List.range(0, 65536).map(|_| None)))
+}
+
+@test
+fn description_requires_complete_text_fields() {
+  field = Bytes.hex("7800000000000000000000170004ffffffff0000")
+  assert columns(Bytes.hex("0002").append(field).append(field)) == ["x", "x"]
+  assert columns(Bytes.hex("0000")) == []
+  assert rejected(|| columns(Bytes.hex("000100")))
+  assert rejected(|| columns(Bytes.hex("000178")))
+  assert rejected(|| columns(Bytes.hex("000078")))
+  assert rejected(|| columns(Bytes.hex("0001").append(field.slice(0, 19)).append(Bytes.hex("01"))))
+}
+
+@test
+fn data_row_checks_field_lengths_and_utf8() {
+  assert row(Bytes.hex("000300000003e99baaffffffff00000000"), 3) == [Some("雪"), None, Some("")]
+  assert row(Bytes.hex("0000"), 0) == []
+  assert rejected(|| row(Bytes.hex("0001ffffffff"), 0))
+  assert rejected(|| row(Bytes.hex("0001fffffffe"), 1))
+  assert rejected(|| row(Bytes.hex("00017fffffff"), 1))
+  assert rejected(|| row(Bytes.hex("00010000000261"), 1))
+  assert rejected(|| row(Bytes.hex("000100000001ff"), 1))
+  assert rejected(|| row(Bytes.hex("00010000000100"), 1))
+  assert rejected(|| row(Bytes.hex("000000"), 0))
+}
+
+@test
+fn command_and_error_response_require_terminators() {
+  assert command(Bytes.encode_utf8("INSERT 0 3\u{0}")) == "INSERT 0 3"
+  assert rejected(|| command(Bytes.hex("41004200")))
+  assert rejected(|| command(Bytes.hex("41")))
+  assert rejected(|| command(Bytes.hex("ff00")))
+  body = Bytes.encode_utf8("M失敗\u{0}Yunknown\u{0}C23505\u{0}\u{0}")
+  assert server_error(body) == ("23505", "失敗")
+  assert rejected(|| server_error(body.slice(0, body.size() - 1)))
+  assert rejected(|| server_error(body.append(Bytes.hex("00"))))
+  assert rejected(|| server_error(Bytes.encode_utf8("Mbad\u{0}\u{0}")))
+  assert rejected(|| server_error(Bytes.encode_utf8("C42!01\u{0}Mbad\u{0}\u{0}")))
+  assert rejected(|| server_error(Bytes.encode_utf8("C23505\u{0}C42P01\u{0}Mbad\u{0}\u{0}")))
+}
+
+fn rejected[A](run: fn() -> A fails WireError) -> Bool {
+  {
+    _ = run()
+    False
+  } escape { WireError(..) -> True }
+}

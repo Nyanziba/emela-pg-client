@@ -1,0 +1,11 @@
+[pome]
+name = "github.com/Nyanziba/emela-pg-client/integration"
+module = "Smoke"
+version = "0.1.0"
+emela = "0.30.0"
+
+[dependencies]
+"github.com/Nyanziba/emela-pg-client" = "v0.1.0"
+
+[replace]
+"github.com/Nyanziba/emela-pg-client" = { path = ".." }

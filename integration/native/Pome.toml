@@ -1,0 +1,18 @@
+[pome]
+name = "github.com/Nyanziba/emela-pg-client/integration/native"
+version = "0.1.0"
+emela = "0.30.0"
+targets = ["native"]
+
+[dependencies]
+"github.com/Nyanziba/emela-pg-client" = "v0.1.0"
+"github.com/Nyanziba/emela-pg-client/integration" = "v0.1.0"
+"github.com/Nyanziba/emela-pg-client/native" = "v0.1.0"
+
+[replace]
+"github.com/Nyanziba/emela-pg-client" = { path = "../.." }
+"github.com/Nyanziba/emela-pg-client/integration" = { path = ".." }
+"github.com/Nyanziba/emela-pg-client/native" = { path = "../../native" }
+
+[external]
+allow = ["github.com/emela-lang/x/tcp"]

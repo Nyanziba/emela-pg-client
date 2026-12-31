@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Disposable test infrastructure only. All PostgreSQL messages are produced by Emela.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+root=$PWD
+export PATH="$HOME/.emela/bin:$PATH"
+openssl_bin=${OPENSSL:-openssl}
+if [[ -z ${OPENSSL:-} && -x /opt/homebrew/opt/openssl@3/bin/openssl ]]; then
+  openssl_bin=/opt/homebrew/opt/openssl@3/bin/openssl
+fi
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/pg-client.XXXXXXXX")
+tmp=$(cd "$tmp" && pwd -P)
+db=
+host_pid=
+cleanup() {
+  if [[ -n $host_pid ]]; then kill "$host_pid" 2>/dev/null || true; wait "$host_pid" 2>/dev/null || true; fi
+  if [[ -n $db ]]; then docker rm -fv "$db" >/dev/null; fi
+  rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+build() {
+  if ! emela build --target "$1" "$2" >"$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
+}
+build js .
+build js ../host
+build native native
+build native src/guest.emel
+build wasm src/guest.emel
+
+"$openssl_bin" req -new -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=localhost' \
+  -addext 'subjectAltName=DNS:localhost' -keyout "$tmp/server.key" -out "$tmp/server.crt" 2>"$tmp/cert.log" || { cat "$tmp/cert.log" >&2; exit 1; }
+export PGPASSWORD
+PGPASSWORD=$("$openssl_bin" rand -hex 24)
+db=$(POSTGRES_PASSWORD="$PGPASSWORD" docker create --rm -e POSTGRES_USER=pgcheck -e POSTGRES_PASSWORD \
+  -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
+  --tmpfs /var/lib/postgresql/data -p 127.0.0.1::5432 \
+  --entrypoint sh postgres:17-alpine -ec '
+    chown postgres:postgres /tmp/server.crt /tmp/server.key
+    chmod 600 /tmp/server.key
+    exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key
+  ')
+docker cp "$tmp/server.key" "$db:/tmp/server.key"
+docker cp "$tmp/server.crt" "$db:/tmp/server.crt"
+docker start "$db" >/dev/null
+port=$(docker port "$db" 5432/tcp | head -n 1)
+port=${port##*:}
+for ((i=0; i<60; i++)); do
+  if docker exec "$db" pg_isready -q -h 127.0.0.1 -U pgcheck; then break; fi
+  sleep 0.5
+done
+docker exec "$db" pg_isready -h 127.0.0.1 -U pgcheck || { docker logs "$db"; exit 1; }
+docker exec "$db" postgres --version
+js="$root/target/emela/js/main.mjs"
+export PGPORT="$port" PGHOST=localhost
+echo 'JS, reject the untrusted test certificate'
+if (unset PGSSLROOTCERT; node "$js") >"$tmp/untrusted.log" 2>&1; then
+  echo "unexpectedly accepted the test certificate" >&2
+  exit 1
+fi
+grep -q "TLS:" "$tmp/untrusted.log" || { cat "$tmp/untrusted.log" >&2; exit 1; }
+export PGSSLROOTCERT="$tmp/server.crt"
+echo 'JS, verified TLS'
+node "$js"
+echo 'Native, loopback only'
+"$root/native/target/emela/native/main" "$port"
+
+hosted() {
+  dir="$tmp/$1"
+  mkdir "$dir"
+  (
+    cd "$dir"
+    unset PGPASSWORD
+    exec node "$root/../host/target/emela/js/main.mjs"
+  ) &
+  host_pid=$!
+  if [[ $1 == wasm ]]; then
+    wasmtime run -S p3=y --env PGPASSWORD --dir "$dir" "$root/target/emela/wasm/main.wasm"
+  else
+    (cd "$dir"; exec "$root/target/emela/native/main")
+  fi
+  wait "$host_pid"
+  host_pid=
+}
+echo 'WASI guest, verified TLS via Emela host'
+hosted wasm
+echo 'Native guest, verified TLS via Emela host'
+hosted native

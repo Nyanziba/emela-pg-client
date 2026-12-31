@@ -1,0 +1,22 @@
+import Std.Process.{Process}
+import Std.Tcp.{Pem, SystemRoots}
+import Std.Env.{Env}
+import Std.FileSystem.{FileSystem}
+import PgClient
+import Std.Console.{Console}
+import Lib
+
+fn main() {
+  with Process() {
+    env <- Env
+    fs <- FileSystem
+    port = Int.parse(env.get("PGPORT").or("5432"))
+    roots = env.get("PGSSLROOTCERT") match {
+      Some(path) -> Pem(text: fs.read_text(path))
+      None       -> SystemRoots
+    }
+    PgClient.connect("localhost", port, roots, Lib.credentials(), || Lib.exercise(True))
+    console <- Console
+    console.print_line("OK verified TLS, SCRAM, SQL and transactions")
+  }
+}

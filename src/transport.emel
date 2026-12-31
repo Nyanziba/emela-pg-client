@@ -1,0 +1,73 @@
+# Transport for one PostgreSQL session. A handler owns one connection.
+import Std.Bytes.{Bytes}
+import Std.Tcp.{Tcp, Connection, Roots, Full, TcpFailure, TlsFailure}
+
+pub error TransportError(message: String) derive Show
+
+pub effect Channel {
+  suspend fn write(data: Bytes) -> () fails TransportError
+  suspend fn read_exact(n: Int) -> Bytes fails TransportError
+}
+
+dyn handler Socket(conn: Connection) -> Channel {
+  with tcp = Tcp {
+    provide {
+      release {
+        tcp.close(conn)
+      }
+
+      fn write(data) {
+        tcp.write(conn, data) escape {
+          TcpFailure(message:) -> fail TransportError(message:)
+          _                    -> fail TransportError(message: "connection closed during write")
+        }
+      }
+
+      fn read_exact(n) {
+        with Tcp by tcp { Tcp.read_exact(conn, n) } escape {
+          TcpFailure(message:) -> fail TransportError(message:)
+          _                    -> fail TransportError(message: "unexpected end of stream")
+        }
+      }
+    }
+  }
+}
+
+fn dial(host: String, port: Int) -> Connection fails TransportError uses { Tcp } {
+  tcp <- Tcp
+  tcp.connect(host, port) escape {
+    TcpFailure(message:) -> fail TransportError(message:)
+    _                    -> fail TransportError(message: "cannot connect to #{host}:#{port}")
+  }
+}
+
+## One verified TLS connection. The server must accept PostgreSQL SSLRequest.
+pub fn tls[A, E, R](
+  host: String,
+  port: Int,
+  roots: Roots,
+  body: fn() -> A fails E uses { Channel, R },
+) -> A fails TransportError | E uses { Tcp, R } {
+  tcp <- Tcp
+  conn = dial(host, port)
+  with Socket(conn:) {
+    channel <- Channel
+    channel.write(Bytes.hex("0000000804d2162f"))
+    if channel.read_exact(1) != Bytes.hex("53") {
+      fail TransportError(message: "server did not accept TLS")
+    }
+    tcp.upgrade_tls(conn, host, Full(roots:)) escape {
+      TlsFailure(message:) -> fail TransportError(message: "TLS: #{message}")
+      _                    -> fail TransportError(message: "TLS negotiation failed")
+    }
+    body()
+  }
+}
+
+## Explicitly opt in to unencrypted loopback, for a local server only.
+pub fn local[A, E, R](port: Int, body: fn() -> A fails E uses { Channel, R }) -> A
+  fails TransportError | E
+  uses { Tcp, R } {
+  conn = dial("127.0.0.1", port)
+  with Socket(conn:) { body() }
+}

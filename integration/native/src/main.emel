@@ -1,0 +1,13 @@
+import Std.Process.{Process, Args}
+import PgNative
+import Smoke
+import PgClient.Transport.{TransportError}
+
+fn main() {
+  with Process() {
+    args <- Args
+    raw = args.get(0).or_fail(TransportError(message: "expected a PostgreSQL port"))
+    port = Int.parse(raw)
+    PgNative.local(port, || Smoke.run(False))
+  }
+}

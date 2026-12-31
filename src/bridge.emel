@@ -1,0 +1,195 @@
+# A one-shot byte channel for a WASI guest whose host owns a verified socket.
+# Run one pair per fresh, private working directory. The launcher removes the directory.
+import Std.Bytes.{Bytes}
+import Std.Clock.{Clock, TestClock}
+import Std.Console.{Console, SystemConsole}
+import Std.FileSystem.{FileSystem, TestFileSystem, TestFiles}
+import Std.Instant
+import Std.State.{State}
+import Std.Task
+import Transport.{Channel, TransportError}
+
+const TIMEOUT_MS: Int = 60000
+const MAX_READ: Int = 16777216
+
+# Strict turn-taking: the receiver removes the data and its marker before replying.
+# Publishing the marker last prevents a peer from seeing a partially written payload.
+fn send(path: String, data: String) -> () fails TransportError uses { FileSystem } {
+  fs <- FileSystem
+  {
+    fs.write_text(path, data)
+    fs.write_text("#{path}.ready", "")
+  } escape { _ -> fail TransportError(message: "bridge write failed") }
+}
+
+fn receive(path: String, stop: String) -> Option[String]
+  fails TransportError
+  uses { FileSystem, Clock } {
+  fs <- FileSystem
+  clock <- Clock
+  marker = "#{path}.ready"
+  loop wait(left: TIMEOUT_MS, delay: 1) {
+    if fs.exists(stop) {
+      None
+    } else if fs.exists(marker) {
+      {
+        value = fs.read_text(path)
+        fs.remove(marker)
+        fs.remove(path)
+        Some(value)
+      } escape { _ -> fail TransportError(message: "bridge read failed") }
+    } else if left <= 0 {
+      fail TransportError(message: "bridge peer timed out")
+    } else {
+      clock.sleep(Int.min(delay, left))
+      wait(left - delay, Int.min(delay * 2, 50))
+    }
+  }
+}
+
+fn request(fs: use FileSystem, clock: use Clock, data: String) -> String fails TransportError {
+  with FileSystem by fs, Clock by clock {
+    send("request", data)
+    receive("response", "failed").or_fail(TransportError(message: "bridge host failed"))
+  }
+}
+
+fn signal(path: String) -> () uses { FileSystem, Console } {
+  console <- Console
+  fs <- FileSystem
+  # On unwinding, keep the original error. If this write fails the peer also has a timeout.
+  fs.write_text(path, "") escape {
+    _ -> console.print_error_line("could not signal bridge shutdown")
+  }
+}
+
+dyn handler Guest() -> Channel {
+  with fs = FileSystem, clock = Clock, console = Console {
+    provide {
+      release { with FileSystem by fs, Console by console { signal("done") } }
+
+      fn write(data) {
+        if request(fs, clock, "write #{data.to_base64()}") != "ok" {
+          fail TransportError(message: "invalid bridge acknowledgment")
+        }
+      }
+
+      fn read_exact(n) {
+        reply = request(fs, clock, "read #{n}")
+        data = Bytes.from_base64(reply).or_fail(TransportError(message: "invalid bridge data"))
+        if data.size() != n { fail TransportError(message: "short bridge response") }
+        data
+      }
+    }
+  }
+}
+
+## Give the guest a sequential channel. Its owner must provide an empty private directory.
+pub fn guest[A, E, R](body: fn() -> A fails E uses { Channel, R }) -> A
+  fails E | TransportError
+  uses { FileSystem, Clock, Console, R } {
+  fs <- FileSystem
+  if ["done", "failed", "request", "request.ready", "response", "response.ready"].any(
+    |name| fs.exists(name),
+  ) {
+    fail TransportError(message: "bridge directory already used")
+  }
+  with Guest() { body() }
+}
+
+fn forward(data: String) -> String fails TransportError uses { Channel } {
+  ch <- Channel
+  data.split(" ") match {
+    ["write", payload] -> {
+      ch.write(Bytes.from_base64(payload).or_fail(TransportError(message: "invalid bridge data")))
+      "ok"
+    }
+    ["read", size] -> {
+      n = Int.parse(size) escape { _ -> fail TransportError(message: "invalid read size") }
+      if n < 0 || n > MAX_READ { fail TransportError(message: "invalid read size") }
+      ch.read_exact(n).to_base64()
+    }
+    _ -> fail TransportError(message: "invalid bridge request")
+  }
+}
+
+## Serve one guest over an open channel. The host only reads and writes bytes.
+pub fn serve() -> () fails TransportError uses { Channel, FileSystem, Clock, Console } {
+  {
+    loop next() {
+      receive("request", "done") match {
+        None -> ()
+        Some(data) -> {
+          reply = Task.timeout(TIMEOUT_MS, || forward(data)).or_fail(
+            TransportError(message: "bridge socket timed out"),
+          )
+          send("response", reply)
+          next()
+        }
+      }
+    }
+  } escape {
+    TransportError(message:) -> {
+      signal("failed")
+      fail TransportError(message:)
+    }
+  }
+}
+
+handler Echo: Channel {
+  fn write(data) {
+    assert data == Bytes.hex("0001ff")
+  }
+
+  fn read_exact(n) {
+    assert n == 3
+    Bytes.hex("0001ff")
+  }
+}
+
+@test
+fn one_session_exchanges_bytes_and_removes_payloads() {
+  files = TestFiles(files: [], directories: [])
+  with (
+    SystemConsole,
+    State(files),
+    TestFileSystem,
+    State(Instant.from_unix_milliseconds(0)),
+    TestClock,
+    Echo,
+  ) {
+    _ = Task.both(
+      || serve(),
+      || guest(|| {
+        ch <- Channel
+        List.each([1, 2], |_| {
+          ch.write(Bytes.hex("0001ff"))
+          assert ch.read_exact(3) == Bytes.hex("0001ff")
+        })
+      }),
+    )
+    state <- State[TestFiles]
+    assert state.get().files == [("done", "")]
+  }
+}
+
+@test
+fn guest_signals_done_even_if_peer_never_responds() {
+  files = TestFiles(files: [], directories: [])
+  with (
+    SystemConsole,
+    State(files),
+    TestFileSystem,
+    State(Instant.from_unix_milliseconds(0)),
+    TestClock,
+  ) {
+    failed = guest(|| {
+      ch <- Channel
+      _ = ch.read_exact(1)
+      False
+    }) escape { TransportError(..) -> True }
+    fs <- FileSystem
+    assert failed
+    assert fs.exists("done")
+  }
+}

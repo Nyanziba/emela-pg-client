@@ -1,0 +1,183 @@
+# PostgreSQL SCRAM-SHA-256, without channel binding (RFC 5802 and RFC 7677).
+import Std.Bytes.{Bytes}
+import Std.Random.{Random, SystemRandom}
+import Hash
+
+pub error ScramError(message: String) derive Show
+
+## A fresh 192-bit nonce. Use SystemRandom for connections to a database.
+pub fn nonce() -> String uses { Random } {
+  r <- Random
+  List.range(0, 24)
+    |> List.map(|_| Int.bit_and(r.int(), 255))
+    |> octets
+    |> Bytes.to_base64
+}
+
+fn octets(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) match {
+    Some(b) -> b
+    None    -> panic("SCRAM byte out of range")
+  }
+}
+
+fn bare(nonce: String) -> String {
+  # PostgreSQL takes the user name from the startup message.
+  "n=,r=#{nonce}"
+}
+
+pub fn first(nonce: String) -> String {
+  "n,,#{bare(nonce)}"
+}
+
+fn xor_bytes(a: Bytes, b: Bytes) -> Bytes {
+  List.zip(a.to_list(), b.to_list())
+    |> List.map(|(x, y)| Int.bit_xor(x, y))
+    |> octets
+}
+
+# Hi in RFC 5802, section 3. One digest is the entire derived key.
+fn hi(key: Bytes, salt: Bytes, rounds: Int) -> Bytes {
+  u1 = Hash.hmac_sha256(key, salt.append(Bytes.hex("00000001")))
+  loop step(left: rounds - 1, prev: u1, total: u1) {
+    if left == 0 {
+      total
+    } else {
+      u = Hash.hmac_sha256(key, prev)
+      step(left - 1, u, xor_bytes(total, u))
+    }
+  }
+}
+
+fn attribute(field: String, prefix: String) -> String fails ScramError {
+  if !field.starts_with(prefix) || field.byte_size() <= 2 {
+    fail ScramError(message: "invalid SCRAM attribute")
+  }
+  bytes = Bytes.encode_utf8(field)
+  bytes.slice(2, bytes.size()).decode_utf8().or_fail(ScramError(message: "invalid SCRAM text"))
+}
+
+fn binary(text: String) -> Bytes fails ScramError {
+  Bytes.from_base64(text).or_fail(ScramError(message: "invalid SCRAM Base64"))
+}
+
+# Refuse unexpected work factors before the first HMAC. The round trip through
+# to_string also rejects a sign and leading zeroes.
+fn iterations(s: String) -> Int fails ScramError {
+  invalid = ScramError(message: "SCRAM iterations must be in 4096..65536")
+  n = Int.parse(s) escape { ParseError(..) -> fail invalid }
+  if n < 4096 || n > 65536 || Int.to_string(n) != s { fail invalid }
+  n
+}
+
+fn challenge_fields(nonce: String, challenge: String) -> (String, Bytes, Int) fails ScramError {
+  if challenge.byte_size() > 4096 {
+    fail ScramError(message: "oversized SCRAM challenge")
+  }
+  challenge.split(",") match {
+    [r, s, i] -> {
+      combined = attribute(r, "r=")
+      valid = combined.code_points().all(|c| c >= 33 && c <= 126)
+      if nonce == "" || !valid || !combined.starts_with(nonce) || combined == nonce {
+        fail ScramError(message: "invalid SCRAM server nonce")
+      }
+      (combined, binary(attribute(s, "s=")), iterations(attribute(i, "i=")))
+    }
+    _ -> fail ScramError(message: "expected SCRAM nonce, salt and iterations")
+  }
+}
+
+## Return the client-final message and the signature to check with verify.
+## The password is encoded directly as UTF-8. Pass a SASLprep-normalized
+## password when the stored password requires normalization.
+pub fn respond(password: String, nonce: String, challenge: String) -> (String, Bytes)
+  fails ScramError {
+  proof(password, nonce, bare(nonce), challenge)
+}
+
+fn proof(
+  password: String,
+  nonce: String,
+  client_first_bare: String,
+  challenge: String,
+) -> (String, Bytes) fails ScramError {
+  (combined, salt, rounds) = challenge_fields(nonce, challenge)
+  without_proof = "c=biws,r=#{combined}"
+  auth = Bytes.encode_utf8("#{client_first_bare},#{challenge},#{without_proof}")
+  salted = hi(Bytes.encode_utf8(password), salt, rounds)
+  client_key = Hash.hmac_sha256(salted, Bytes.encode_utf8("Client Key"))
+  signature = Hash.hmac_sha256(Hash.sha256(client_key), auth)
+  client_proof = xor_bytes(client_key, signature).to_base64()
+  server_key = Hash.hmac_sha256(salted, Bytes.encode_utf8("Server Key"))
+  ("#{without_proof},p=#{client_proof}", Hash.hmac_sha256(server_key, auth))
+}
+
+## Only a verified server-final message completes the exchange.
+pub fn verify(expected: Bytes, final_message: String) -> () fails ScramError {
+  if final_message.byte_size() != 46 || expected.size() != 32 {
+    fail ScramError(message: "invalid SCRAM server-final message")
+  }
+  actual = binary(attribute(final_message, "v="))
+  if !Hash.constant_time_equal(expected, actual) {
+    fail ScramError(message: "SCRAM server signature mismatch")
+  }
+}
+
+@test
+fn postgres_client_first() {
+  with SystemRandom {
+    n = nonce()
+    assert binary(n).size() == 24
+    assert first(n) == "n,,n=,r=#{n}"
+  }
+}
+
+@test
+fn rfc7677_section_3() {
+  n = "rOprNGfwEbeRWgbNEkqO"
+  r = "#{n}%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+  challenge = "r=#{r},s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+  (reply, signature) = proof("pencil", n, "n=user,r=#{n}", challenge)
+  assert reply == "c=biws,r=#{r},p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+  verify(signature, "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+}
+
+@test
+fn rejects_bad_challenges() {
+  [
+    "r=abc,s=YQ==,i=4096",
+    "r=badabc,s=YQ==,i=4096",
+    "r=abc x,s=YQ==,i=4096",
+    "r=abcd,s=!,i=4096",
+    "r=abcd,s=,i=4096",
+    "r=abcd,s=YQ==,i=4095",
+    "r=abcd,s=YQ==,i=65537",
+    "r=abcd,s=YQ==,i=+4096",
+    "r=abcd,s=YQ==,i=4294971392",
+    "m=required,r=abcd,s=YQ==,i=4096",
+    "r=abcd,s=YQ==,i=4096,i=4096",
+  ].each(|challenge| {
+    rejected = {
+      _ = challenge_fields("abc", challenge)
+      False
+    } escape { ScramError(..) -> True }
+    assert rejected
+  })
+}
+
+@test
+fn rejects_bad_server_signatures() {
+  signature = Hash.sha256(Bytes.empty())
+  [
+    "e=invalid-proof",
+    "v=",
+    "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=",
+    "v=#{signature.to_base64()},e=invalid-proof",
+  ].each(|message| {
+    rejected = {
+      verify(signature, message)
+      False
+    } escape { ScramError(..) -> True }
+    assert rejected
+  })
+}

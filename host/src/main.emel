@@ -1,0 +1,24 @@
+# One TLS connection for a PgClient.Bridge guest in the same private directory.
+import Std.Process.{Process}
+import Std.FileSystem.{FileSystem}
+import Std.Tcp.{Pem, SystemRoots}
+import Std.Env.{Env}
+import Std.Task
+import PgClient.Transport.{TransportError}
+import PgClient.Bridge
+
+fn main() {
+  with Process() {
+    env <- Env
+    fs <- FileSystem
+    host = env.get("PGHOST").or("localhost")
+    port = Int.parse(env.get("PGPORT").or("5432"))
+    roots = env.get("PGSSLROOTCERT") match {
+      Some(path) -> Pem(text: fs.read_text(path))
+      None       -> SystemRoots
+    }
+    Task.timeout(120000, || Transport.tls(host, port, roots, || Bridge.serve())).or_fail(
+      TransportError(message: "TLS host session timed out"),
+    )
+  }
+}
