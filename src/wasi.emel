@@ -1,0 +1,34 @@
+# PostgreSQL directly over WASI sockets. The guest holds credentials and CA roots.
+import Std.Clock.{Clock}
+import Std.Env.{Env}
+import Std.FileSystem.{FileSystem}
+import Std.Random.{Random}
+import Lib.{Client, Login, PgError}
+import Transport.{TransportError}
+import Tls
+import Trust
+import WasiTcp
+
+## Connect to a numeric IPv4 endpoint and verify the server's DNS name independently.
+## Requires the selfhost wasi-tcp v1 linker and WASI network permission.
+pub fn connect_ca[A, E, R](
+  ip: String,
+  host: String,
+  port: Int,
+  roots: String,
+  login: Login,
+  body: fn() -> A fails E uses { Client, R },
+) -> A fails TransportError | PgError | E uses { Clock, Io, Random, R } {
+  WasiTcp.connect(ip, port, || Tls.upgrade_ca(host, roots, || Lib.session(login, body)))
+}
+
+## Supply SSL_CERT_FILE relative to a preopened directory containing a trusted CA bundle.
+pub fn connect_system[A, E, R](
+  ip: String,
+  host: String,
+  port: Int,
+  login: Login,
+  body: fn() -> A fails E uses { Client, R },
+) -> A fails TransportError | PgError | E uses { Clock, Io, Random, Env, FileSystem, R } {
+  connect_ca(ip, host, port, Trust.system(), login, body)
+}

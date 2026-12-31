@@ -1,0 +1,22 @@
+# Verify using an explicit SSL_CERT_FILE or the system CA bundle.
+import Std.Process.{Process}
+import Std.Env.{Env}
+import Std.Console.{Console}
+import PgNative
+import Smoke
+import Tls
+
+fn main() {
+  with Process() {
+    env <- Env
+    console <- Console
+    port = Int.parse(env.get("PGPORT").or("5432"))
+    PgNative.connect_system(
+      env.get("PGHOST").or("localhost"),
+      port,
+      Smoke.credentials(),
+      Tls.exercise,
+    )
+    console.print_line("OK Native CA, TLS 1.3, SCRAM, SQL, transactions and 60000-byte parameter")
+  }
+}

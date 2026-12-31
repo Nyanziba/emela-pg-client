@@ -1,0 +1,536 @@
+# An ordered X.509 server path (RFC 5280), rooted exclusively in a local bundle.
+# Names are matched by identical encoded DNs. DNS-IDs are exact ASCII SANs.
+# Unsupported constraints, certificate algorithms and critical extensions fail closed.
+import Std.Bytes.{Bytes}
+import Std.Instant.{Instant}
+import Transport.{TransportError}
+import Der.{Fields, invalid, octet, only, take}
+import Pss
+import Secp
+
+pub enum Key {
+  Rsa(Bytes)
+  Ec(Bytes)
+}
+
+enum Role {
+  Direct(String)
+  Server(String)
+  Authority(Int)
+}
+
+fn rsa_key(data: Bytes) -> Key fails TransportError {
+  (modulus, exponent) = take(only(data, 48), 2)
+  if only(exponent, 2) != Bytes.hex("010001") { fail invalid() }
+  if octet(modulus, 0) != 0 || octet(modulus, 1) < 128 { fail invalid() }
+  size = modulus.size() - 1
+  if size != 256 && size != 384 && size != 512 { fail invalid() }
+  if octet(modulus, size) % 2 == 0 { fail invalid() }
+  Rsa(modulus.slice(1, modulus.size()))
+}
+
+fn public_key(spki: Bytes) -> Key fails TransportError {
+  (algorithm, bits) = take(spki, 48)
+  data = Der.aligned(only(bits, 3))
+  # rsaEncryption + NULL, or id-ecPublicKey + prime256v1. No explicit curves.
+  if algorithm == Bytes.hex("06092a864886f70d0101010500") {
+    rsa_key(data)
+  } else if algorithm == Bytes.hex("06072a8648ce3d020106082a8648ce3d030107")
+    && Secp.valid_point(data) {
+    Ec(data)
+  } else {
+    fail TransportError(message: "TLS: unsupported certificate public key")
+  }
+}
+
+fn dns_label(label: String) -> Bool {
+  label.byte_size() >= 1
+    && label.byte_size() <= 63
+    && !label.starts_with("-")
+    && !label.ends_with("-")
+    && label.code_points().all(|c| {
+      (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c == 45
+    })
+}
+
+fn dns_name(host: String) -> Bool {
+  host.byte_size() <= 253
+    && !host.code_points().all(|c| (c >= 48 && c <= 57) || c == 46)
+    && host.split(".").all(dns_label)
+}
+
+fn matches_san(names: Bytes, dns: String) -> Bool fails TransportError {
+  loop check(rest: only(names, 48), found: False, left: 512) {
+    if rest.is_empty() {
+      found
+    } else {
+      if left == 0 { fail invalid() }
+      tag = octet(rest, 0)
+      (value, more) = take(rest, tag)
+      matched = tag == 130 && value.decode_utf8().or_fail(invalid()).to_ascii_lowercase() == dns
+      check(more, found || matched, left - 1)
+    }
+  }
+}
+
+fn server_usage(value: Bytes) -> Bool fails TransportError {
+  loop check(rest: only(value, 48), found: False, left: 64) {
+    if rest.is_empty() {
+      found
+    } else {
+      if left == 0 { fail invalid() }
+      (oid, more) = take(rest, 6)
+      check(more, found || oid == Bytes.hex("2b06010505070301"), left - 1)
+    }
+  }
+}
+
+fn extension_data(tail: Bytes) -> (Bool, Bytes) fails TransportError {
+  critical = octet(tail, 0) == 1
+  data = if critical {
+    (flag, value) = take(tail, 1)
+    if flag != Bytes.hex("ff") { fail invalid() }
+    value
+  } else {
+    tail
+  }
+  (critical, only(data, 4))
+}
+
+## Validate even before sending the server name in a ClientHello.
+pub fn check_host(host: String) -> () fails TransportError {
+  if !dns_name(host.to_ascii_lowercase()) {
+    fail TransportError(message: "TLS: expected an ASCII DNS name")
+  }
+}
+
+fn key_usage(data: Bytes, role: Role) -> () fails TransportError {
+  bits = only(data, 3)
+  unused = octet(bits, 0)
+  if bits.size() > 3 || unused > 7 { fail invalid() }
+  last = octet(bits, bits.size() - 1)
+  if last.bit_and(Int.shift_left(1, unused + 1) - 1) != Int.shift_left(1, unused) { fail invalid() }
+  if bits.size() == 3 && last != 128 { fail invalid() }
+  flags = octet(bits, 1)
+  # keyCertSign for authorities, digitalSignature for TLS 1.3 servers.
+  mask = role match {
+    Authority(_) -> 4
+    _            -> 128
+  }
+  if flags.bit_and(mask) == 0 { fail TransportError(message: "TLS: incompatible key usage") }
+}
+
+fn depth_limit(b: Bytes) -> Int fails TransportError {
+  if b.is_empty() {
+    8
+  } else {
+    limit = only(b, 2)
+    Der.nonnegative(limit)
+    if limit.size() > 1 { 8 } else { octet(limit, 0) }
+  }
+}
+
+fn constraints(value: Bytes, role: Role) -> () fails TransportError {
+  data = only(value, 48)
+  is_ca = !data.is_empty()
+  # The default cA value is false and must be omitted in DER.
+  depth = if is_ca {
+    (flag, rest) = take(data, 1)
+    if flag != Bytes.hex("ff") { fail invalid() }
+    depth_limit(rest)
+  } else {
+    0
+  }
+  role match {
+    Authority(below) -> {
+      if !is_ca { fail TransportError(message: "TLS: issuer is not a CA") }
+      if below > depth { fail TransportError(message: "TLS: path length exceeded") }
+    }
+    Server(_) -> if is_ca { fail TransportError(message: "TLS: CA used as a server certificate") }
+    # Preserve the explicit pin mode for local self-signed certificates.
+    Direct(_) -> ()
+  }
+}
+
+fn names(value: Bytes, role: Role) -> () fails TransportError {
+  dns = role match {
+    Direct(s)    -> Some(s)
+    Server(s)    -> Some(s)
+    Authority(_) -> None
+  }
+  dns match {
+    Some(s) -> {
+      if !matches_san(value, s) { fail TransportError(message: "TLS: wrong server DNS name") }
+    }
+    None -> { _ = only(value, 48) }
+  }
+}
+
+# These path constraints are outside this profile. Reject them even if an issuer
+# omits the critical flag, rather than silently treating the path as unrestricted.
+fn unsupported(oid: Bytes) -> Bool {
+  (
+    oid == Bytes.hex("551d1e")
+      || oid == Bytes.hex("551d21")
+      || oid == Bytes.hex("551d24")
+      || oid == Bytes.hex("551d36")
+  )
+}
+
+fn check_extension(oid: Bytes, tail: Bytes, role: Role) -> () fails TransportError {
+  (critical, value) = extension_data(tail)
+  if oid == Bytes.hex("551d11") {
+    names(value, role)
+  } else if oid == Bytes.hex("551d0f") {
+    key_usage(value, role)
+  } else if oid == Bytes.hex("551d25") {
+    if !server_usage(value) { fail TransportError(message: "TLS: incompatible extended key usage") }
+  } else if oid == Bytes.hex("551d13") {
+    constraints(value, role)
+  } else if critical || unsupported(oid) {
+    fail TransportError(message: "TLS: unsupported certificate extension")
+  }
+}
+
+fn required(seen: List[Bytes], role: Role) -> () fails TransportError {
+  role match {
+    Authority(_) -> {
+      if !seen.any(|id| id == Bytes.hex("551d13")) {
+        fail TransportError(message: "TLS: missing CA basic constraints")
+      }
+    }
+    _ -> {
+      if !seen.any(|id| id == Bytes.hex("551d11")) {
+        fail TransportError(message: "TLS: missing subjectAltName")
+      }
+    }
+  }
+}
+
+fn extensions(b: Bytes, role: Role) -> () fails TransportError {
+  loop check(rest: only(only(b, 163), 48), seen: []) {
+    if rest.is_empty() {
+      required(seen, role)
+    } else {
+      if seen.length() >= 64 { fail invalid() }
+      (ext, more) = take(rest, 48)
+      (oid, tail) = take(ext, 6)
+      if oid.is_empty() || seen.any(|prior| prior == oid) { fail invalid() }
+      check_extension(oid, tail, role)
+      check(more, [oid, ..seen])
+    }
+  }
+}
+
+fn checked(cert: Fields, role: Role, now: Instant) -> Key fails TransportError {
+  Der.validity(cert.period, now)
+  extensions(cert.extensions, role)
+  public_key(cert.spki)
+}
+
+## Parse and validate a provisioned pin, before the connection is opened.
+pub fn local_key(pem: String, host: String, now: Instant) -> (Bytes, Key) fails TransportError {
+  check_host(host)
+  der = Der.single(pem)
+  (der, checked(Der.fields(der), Direct(host.to_ascii_lowercase()), now))
+}
+
+## A single independently provisioned leaf certificate, RSA or P-256.
+pub fn pinned(pem: String, host: String, now: Instant, leaf: Bytes) -> Key fails TransportError {
+  (der, key) = local_key(pem, host, now)
+  if leaf != der { fail TransportError(message: "TLS: server certificate pin mismatch") }
+  key
+}
+
+fn sha256(algorithm: Bytes) -> Bool fails TransportError {
+  id = only(algorithm, 48)
+  id == Bytes.hex("06096086480165030402010500") || id == Bytes.hex("0609608648016503040201")
+}
+
+# RFC 4055 section 3.1. Require every non-default field explicitly and
+# allow only the default (omitted) trailer field.
+fn pss_sha256(alg: Bytes) -> Bool fails TransportError {
+  (oid, params) = take(alg, 6)
+  if oid != Bytes.hex("2a864886f70d01010a") {
+    False
+  } else {
+    (hash, rest) = take(only(params, 48), 160)
+    (mask, salt) = take(rest, 161)
+    (mgf, digest) = take(only(mask, 48), 6)
+    sha256(hash)
+      && mgf == Bytes.hex("2a864886f70d010108")
+      && sha256(digest)
+      && only(salt, 162) == Bytes.hex("020120")
+  }
+}
+
+fn signed_by(cert: Fields, parent: Key) -> Bool {
+  alg = cert.algorithm
+  parent match {
+    Rsa(modulus) -> {
+      # sha256WithRSAEncryption with NULL or absent parameters.
+      supported = (
+        alg == Bytes.hex("06092a864886f70d01010b0500") || alg == Bytes.hex("06092a864886f70d01010b")
+      )
+      if supported {
+        Pss.verify_pkcs1(modulus, cert.signed, cert.signature)
+      } else {
+        pss = pss_sha256(alg) escape { TransportError(..) -> False }
+        pss && Pss.verify(modulus, cert.signed, cert.signature)
+      }
+    }
+    Ec(point) -> {
+      # ecdsa-with-SHA256 has absent parameters.
+      alg == Bytes.hex("06082a8648ce3d040302") && Secp.verify(point, cert.signed, cert.signature)
+    }
+  }
+}
+
+type Link(der: Bytes, cert: Fields, depth: Int, ca: Bool)
+
+# Count only non-self-issued CAs below the next issuer. The leaf never counts.
+fn next_link(child: Link, der: Bytes, now: Instant) -> Link fails TransportError {
+  parent = Der.fields(der)
+  if child.cert.issuer != parent.subject { fail TransportError(message: "TLS: issuer mismatch") }
+  key = checked(parent, Authority(child.depth), now)
+  if !signed_by(child.cert, key) {
+    fail TransportError(message: "TLS: invalid certificate signature")
+  }
+  depth = if parent.issuer == parent.subject { child.depth } else { child.depth + 1 }
+  Link(der:, cert: parent, depth:, ca: True)
+}
+
+fn trusted_by(block: String, last: Link, now: Instant) -> Bool fails TransportError {
+  # System bundles can include comments and textual certificate descriptions between blocks.
+  raw = block.split("-----END CERTIFICATE-----") match {
+    [b64, _] -> Der.decode(b64)
+    _        -> fail invalid()
+  }
+  # A peer-supplied root is only a trust anchor if also installed locally.
+  # The identical cert has already passed next_link, including its CA role.
+  if raw == last.der {
+    last.ca
+  } else {
+    root = Der.fields(raw)
+    if root.subject != last.cert.issuer {
+      False
+    } else {
+      key = checked(root, Authority(last.depth), now)
+      signed_by(last.cert, key)
+    }
+  }
+}
+
+# Split only once across the entire bundle. Decode one anchor at a time. Unsupported
+# keys and expired roots cannot grant trust, and don't disable other local anchors.
+fn trust(roots: String, last: Link, now: Instant) -> () fails TransportError {
+  if roots.byte_size() > 4194304 { fail TransportError(message: "TLS: CA bundle too large") }
+  candidates = roots.split("-----BEGIN CERTIFICATE-----").tail()
+  if candidates.length() > 2048 { fail TransportError(message: "TLS: too many CA certificates") }
+  found = candidates.any(|block| {
+    trusted_by(block, last, now) escape { TransportError(..) -> False }
+  })
+  if !found { fail TransportError(message: "TLS: untrusted certificate chain") }
+}
+
+## Check a leaf-first TLS certificate list against a trusted local CA bundle.
+## Accept an optional final root. Each intervening certificate must directly
+## sign its predecessor. The host must match a DNS subjectAltName.
+pub fn validate(roots: String, host: String, now: Instant, chain: List[Bytes]) -> Key
+  fails TransportError {
+  check_host(host)
+  if chain.length() > 8 { fail TransportError(message: "TLS: too many certificates") }
+  der = chain.head().or_fail(TransportError(message: "TLS: missing server certificate"))
+  cert = Der.fields(der)
+  key = checked(cert, Server(host.to_ascii_lowercase()), now)
+  first = Link(der:, cert:, depth: 0, ca: False)
+  last = loop follow(left: chain.tail(), child: first, seen: [der]) {
+    left match {
+      [] -> child
+      [issuer, ..rest] -> {
+        if seen.any(|earlier| earlier == issuer) {
+          fail TransportError(message: "TLS: duplicate certificate")
+        }
+        follow(rest, next_link(child, issuer, now), [issuer, ..seen])
+      }
+    }
+  }
+  trust(roots, last, now)
+  key
+}
+
+@test
+fn exact_dns_names() {
+  assert matches_san(Bytes.hex("300b82094c4f43414c484f5354"), "localhost")
+  assert !matches_san(Bytes.hex("300b82094c4f43414c484f5354"), "host")
+  assert dns_name("db-1.example.org")
+  assert !dns_name("127.0.0.1")
+  assert !dns_name("db..example")
+  assert !dns_name("*.example")
+  not_a_name = {
+    _ = matches_san(Bytes.hex("30038201ff"), "localhost")
+    False
+  } escape { TransportError(..) -> True }
+  assert not_a_name
+  missing_san = {
+    extensions(Bytes.hex("a3023000"), Server("localhost"))
+    False
+  } escape { TransportError(message:) -> message == "TLS: missing subjectAltName" }
+  assert missing_san
+}
+
+@test
+fn ca_constraints_and_usage() {
+  zero = Bytes.hex("30060101ff020100")
+  constraints(zero, Authority(0))
+  exceeded = {
+    constraints(zero, Authority(1))
+    False
+  } escape { TransportError(message:) -> message == "TLS: path length exceeded" }
+  assert exceeded
+  not_ca = {
+    constraints(Bytes.hex("3000"), Authority(0))
+    False
+  } escape { TransportError(message:) -> message == "TLS: issuer is not a CA" }
+  assert not_ca
+  key_usage(Bytes.hex("03020204"), Authority(0))
+  wrong_usage = {
+    key_usage(Bytes.hex("03020780"), Authority(0))
+    False
+  } escape { TransportError(message:) -> message == "TLS: incompatible key usage" }
+  assert wrong_usage
+}
+
+@test
+fn unsupported_extensions() {
+  [("2a03", "0101ff0400"), ("551d1e", "04023000")].each(|(oid, rest)| {
+    rejected = {
+      check_extension(Bytes.hex(oid), Bytes.hex(rest), Authority(0))
+      False
+    } escape { TransportError(message:) -> message == "TLS: unsupported certificate extension" }
+    assert rejected
+  })
+  wrong_purpose = {
+    check_extension(
+      Bytes.hex("551d25"),
+      Bytes.hex("040c300a06082b06010505070302"),
+      Server("localhost"),
+    )
+    False
+  } escape { TransportError(message:) -> message == "TLS: incompatible extended key usage" }
+  assert wrong_purpose
+  missing_constraints = {
+    extensions(Bytes.hex("a3023000"), Authority(0))
+    False
+  } escape { TransportError(message:) -> message == "TLS: missing CA basic constraints" }
+  assert missing_constraints
+}
+
+# Public test certificates generated with OpenSSL 3. The issuing RDNs deliberately
+# differ from the host. Both CA certificates have a path length constraint.
+fn example() -> (String, Bytes, Bytes) fails TransportError {
+  root = [
+    "MIIBfTCCASOgAwIBAgIBATAKBggqhkjOPQQDAjAUMRIwEAYDVQQDDAlUZXN0IFJv",
+    "b3QwHhcNMjYxMjMxMTg0OTA0WhcNMzYxMjI4MTg0OTA0WjAUMRIwEAYDVQQDDAlU",
+    "ZXN0IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASrnXRWly2QSelv8wH7",
+    "Vu68bhhC1TDO+PxWpkvDIwxiOpZ2MnOX3GlwpaW/V9YAJKS66y4GYhljkstU6XlV",
+    "2P8Mo2YwZDAdBgNVHQ4EFgQU2AqF6ySDK9Cy3SDtdvFS2yRM1XcwHwYDVR0jBBgw",
+    "FoAU2AqF6ySDK9Cy3SDtdvFS2yRM1XcwEgYDVR0TAQH/BAgwBgEB/wIBATAOBgNV",
+    "HQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwIDSAAwRQIhAJnqC8Kx1+tcRLWl4GG/TFsH",
+    "alDEW7nHKnWFWHTTq+HtAiB+3nryAeXS/ehHgdPO5VN/TJdjkS9rHjy81Wk/Q6WU",
+    "9g==",
+  ].join("")
+  inter = [
+    "MIIBhDCCASugAwIBAgIBAjAKBggqhkjOPQQDAjAUMRIwEAYDVQQDDAlUZXN0IFJv",
+    "b3QwHhcNMjYxMjMxMTg0OTA0WhcNMjcxMjMxMTg0OTA0WjAcMRowGAYDVQQDDBFU",
+    "ZXN0IEludGVybWVkaWF0ZTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABPwAVr6C",
+    "6A2ZtPS3hsQW9bGUDwO6pNMCValnoBiBozGzh+PNcYNuuKYrmMImwVm3c5AeNNw9",
+    "BRyVDoPXMnZFriSjZjBkMBIGA1UdEwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQD",
+    "AgEGMB0GA1UdDgQWBBSKNkWCai+0AIZW2GseIftwDAnRczAfBgNVHSMEGDAWgBTY",
+    "CoXrJIMr0LLdIO128VLbJEzVdzAKBggqhkjOPQQDAgNHADBEAiAfzX4GXR3zPRdf",
+    "9fxsFT7+sPaK3PigrjmL0b3Z4E4bxgIgfEz7Bfm7U3hC74d54poR7l5R5G9kEHe/",
+    "0j71KGW2vOo=",
+  ].join("")
+  leaf = [
+    "MIIBtTCCAVugAwIBAgIBAzAKBggqhkjOPQQDAjAcMRowGAYDVQQDDBFUZXN0IElu",
+    "dGVybWVkaWF0ZTAeFw0yNjEyMzExODQ5MDRaFw0yNzA2MjkxODQ5MDRaMBcxFTAT",
+    "BgNVBAMMDG5vdC10aGUtaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABHiO",
+    "gbL9zDAZDFzlDO/pSMI+cblm84P+lLrm2qluCrkLEmJp9Ff1YF/SWzBgUg/qccRU",
+    "veMwQbjWPIn8VCp/aAKjgZIwgY8wDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMC",
+    "B4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYDVR0RBBMwEYIPZGIuZXhhbXBsZS50",
+    "ZXN0MB0GA1UdDgQWBBRVijyrnZY7r4zKcFvlY1KzWP/dwTAfBgNVHSMEGDAWgBSK",
+    "NkWCai+0AIZW2GseIftwDAnRczAKBggqhkjOPQQDAgNIADBFAiBM5UoiSQA3aJ2q",
+    "TGpK2OapJhiSGqhCP+5aMk9+9cy3+AIhAM9nW6c+lWRdQIpSHt6lNo+UUtho3Gkp",
+    "ntit3JaJN7oi",
+  ].join("")
+  (
+    "-----BEGIN CERTIFICATE-----\n#{root}\n-----END CERTIFICATE-----",
+    Der.decode(inter),
+    Der.decode(leaf),
+  )
+}
+
+@test
+fn ecdsa_path_with_optional_root() {
+  (root, inter, leaf) = example()
+  now = Instant.parse("2027-02-01T00:00:00Z")
+  bundle = "# test bundle\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n#{root}"
+  base = validate(bundle, "DB.EXAMPLE.TEST", now, [leaf, inter])
+  base match {
+    Ec(point) -> assert point.size() == 65
+    _         -> panic("expected P-256")
+  }
+  _ = validate(root, "db.example.test", now, [leaf, inter, Der.single(root)])
+  pin = "-----BEGIN CERTIFICATE-----\n#{leaf.to_base64()}\n-----END CERTIFICATE-----"
+  _ = pinned(pin, "db.example.test", now, leaf)
+  rejected = {
+    _ = pinned(pin, "db.example.test", now, inter)
+    False
+  } escape { TransportError(message:) -> message == "TLS: server certificate pin mismatch" }
+  assert rejected
+}
+
+@test
+fn rejects_untrusted_or_incomplete_chain() {
+  (root, inter, leaf) = example()
+  now = Instant.parse("2027-02-01T00:00:00Z")
+  wrong_host = {
+    _ = validate(root, "not-the-host", now, [leaf, inter])
+    False
+  } escape { TransportError(message:) -> message == "TLS: wrong server DNS name" }
+  assert wrong_host
+  missing = {
+    _ = validate(root, "db.example.test", now, [leaf])
+    False
+  } escape { TransportError(message:) -> message == "TLS: untrusted certificate chain" }
+  assert missing
+  untrusted = {
+    _ = validate("", "db.example.test", now, [leaf, inter, Der.single(root)])
+    False
+  } escape { TransportError(message:) -> message == "TLS: untrusted certificate chain" }
+  assert untrusted
+  invalid_signature = {
+    i = leaf.size() - 1
+    wrong = Bytes.from_list([octet(leaf, i).bit_xor(1)]).or_fail(invalid())
+    _ = validate(root, "db.example.test", now, [leaf.slice(0, i).append(wrong), inter])
+    False
+  } escape { TransportError(message:) -> message == "TLS: invalid certificate signature" }
+  assert invalid_signature
+}
+
+@test
+fn rsa_pss_parameters() {
+  prefix = Bytes.concat(
+    [
+      Bytes.hex("06092a864886f70d01010a3034a00f300d06096086480165030402010500"),
+      Bytes.hex("a11c301a06092a864886f70d010108300d06096086480165030402010500a2030201"),
+    ],
+  )
+  assert pss_sha256(prefix.append(Bytes.hex("20")))
+  assert !pss_sha256(prefix.append(Bytes.hex("10")))
+  malformed = {
+    _ = pss_sha256(prefix)
+    False
+  } escape { TransportError(..) -> True }
+  assert malformed
+}

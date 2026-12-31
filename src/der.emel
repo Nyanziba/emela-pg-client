@@ -1,0 +1,174 @@
+# Restricted DER reader for the TLS certificate profile. Lengths are definite and
+# minimally encoded. Certificates are limited to 65535 bytes before parsing.
+import Std.Bytes.{Bytes}
+import Std.Instant.{Instant}
+import Transport.{TransportError}
+
+pub fn invalid() -> TransportError {
+  TransportError(message: "TLS: unsupported server certificate")
+}
+
+pub fn octet(b: Bytes, at: Int) -> Int fails TransportError { b.get(at).or_fail(invalid()) }
+
+# Read one definite-length DER value and the remaining input. The certificate is bounded
+# to 65535 bytes and non-minimal encodings are rejected.
+pub fn take(input: Bytes, tag: Int) -> (Bytes, Bytes) fails TransportError {
+  if octet(input, 0) != tag { fail invalid() }
+  first = octet(input, 1)
+  (start, n) = first match {
+    129 -> {
+      length = octet(input, 2)
+      if length < 128 { fail invalid() }
+      (3, length)
+    }
+    130 -> {
+      length = octet(input, 2) * 256 + octet(input, 3)
+      if length < 256 { fail invalid() }
+      (4, length)
+    }
+    _ -> {
+      if first > 127 { fail invalid() }
+      (2, first)
+    }
+  }
+  if start + n > input.size() { fail invalid() }
+  (input.slice(start, start + n), input.slice(start + n, input.size()))
+}
+
+pub fn only(input: Bytes, tag: Int) -> Bytes fails TransportError {
+  (value, rest) = take(input, tag)
+  if !rest.is_empty() { fail invalid() }
+  value
+}
+
+fn digits(b: Bytes, i: Int) -> String fails TransportError {
+  b.slice(i, i + 2).decode_utf8().or_fail(invalid())
+}
+
+fn year_prefix(b: Bytes, kind: Int) -> String fails TransportError {
+  if kind == 24 {
+    digits(b, 0)
+  } else if octet(b, 0) >= 53 {
+    "19"
+  } else {
+    "20"
+  }
+}
+
+fn time(b: Bytes, kind: Int) -> Instant fails TransportError {
+  if kind != 23 && kind != 24 { fail invalid() }
+  offset = if kind == 23 { 2 } else { 4 }
+  if b.size() != offset + 11 || octet(b, offset + 10) != 90 { fail invalid() }
+  if !b.slice(0, offset + 10).to_list().all(|c| c >= 48 && c <= 57) { fail invalid() }
+  century = year_prefix(b, kind)
+  year = "#{century}#{digits(b, offset - 2)}"
+  date = "#{year}-#{digits(b, offset)}-#{digits(b, offset + 2)}"
+  clock = "#{digits(b, offset + 4)}:#{digits(b, offset + 6)}:#{digits(b, offset + 8)}"
+  Instant.parse("#{date}T#{clock}Z") escape { ParseError(..) -> fail invalid() }
+}
+
+pub fn validity(b: Bytes, now: Instant) -> () fails TransportError {
+  start_tag = octet(b, 0)
+  (start, rest) = take(b, start_tag)
+  end_tag = octet(rest, 0)
+  end = only(rest, end_tag)
+  if now < time(start, start_tag) || now > time(end, end_tag) {
+    fail TransportError(message: "TLS: certificate is outside its validity period")
+  }
+}
+
+## Validate a DER nonnegative INTEGER, accepting only the required sign octet.
+pub fn nonnegative(value: Bytes) -> () fails TransportError {
+  first = octet(value, 0)
+  if first >= 128 || (value.size() > 1 && first == 0 && octet(value, 1) < 128) { fail invalid() }
+}
+
+## A BIT STRING containing whole octets, excluding its unused-bit count.
+pub fn aligned(bits: Bytes) -> Bytes fails TransportError {
+  if bits.size() < 2 || octet(bits, 0) != 0 { fail invalid() }
+  bits.slice(1, bits.size())
+}
+
+## Keep exactly the original encoded TBSCertificate for signature verification.
+pub type Fields(
+  signed: Bytes,
+  algorithm: Bytes,
+  signature: Bytes,
+  issuer: Bytes,
+  subject: Bytes,
+  period: Bytes,
+  spki: Bytes,
+  extensions: Bytes,
+)
+
+pub fn fields(der: Bytes) -> Fields fails TransportError {
+  if der.size() > 65535 { fail invalid() }
+  outer = only(der, 48)
+  (tbs, signature_fields) = take(outer, 48)
+  signed = outer.slice(0, outer.size() - signature_fields.size())
+  (algorithm, bits) = take(signature_fields, 48)
+  signature = aligned(only(bits, 3))
+  (version, serial) = take(tbs, 160)
+  if version != Bytes.hex("020102") { fail invalid() }
+  (number, alg) = take(serial, 2)
+  nonnegative(number)
+  if number.size() > 20 { fail invalid() }
+  (inner, before_issuer) = take(alg, 48)
+  if algorithm != inner { fail invalid() }
+  (issuer, dates) = take(before_issuer, 48)
+  if issuer.is_empty() { fail invalid() }
+  (period, before_subject) = take(dates, 48)
+  (subject, key) = take(before_subject, 48)
+  (spki, extensions) = take(key, 48)
+  Fields(signed:, algorithm:, signature:, issuer:, subject:, period:, spki:, extensions:)
+}
+
+## Decode a single PEM block's Base64 content, without the boundary lines.
+pub fn decode(b64: String) -> Bytes fails TransportError {
+  if b64.byte_size() > 100000 { fail invalid() }
+  compact = b64.split("\r").join("").split("\n").join("")
+  der = Bytes.from_base64(compact).or_fail(invalid())
+  if der.is_empty() || der.size() > 65535 { fail invalid() }
+  der
+}
+
+pub fn single(pem: String) -> Bytes fails TransportError {
+  if pem.byte_size() > 100000 { fail invalid() }
+  pem.trim().split("-----BEGIN CERTIFICATE-----") match {
+    ["", encoded] -> encoded.split("-----END CERTIFICATE-----") match {
+      [s, ""] -> decode(s)
+      _       -> fail invalid()
+    }
+    _ -> fail invalid()
+  }
+}
+
+@test
+fn date_formats() {
+  assert time(Bytes.encode_utf8("491231235959Z"), 23) == Instant.parse("2049-12-31T23:59:59Z")
+  assert time(Bytes.encode_utf8("500101000000Z"), 23) == Instant.parse("1950-01-01T00:00:00Z")
+  assert time(Bytes.encode_utf8("20500101000000Z"), 24) == Instant.parse("2050-01-01T00:00:00Z")
+  bad_date = {
+    _ = time(Bytes.encode_utf8("990230000000Z"), 23)
+    False
+  } escape { TransportError(..) -> True }
+  assert bad_date
+}
+
+@test
+fn rejects_invalid_der_and_expired_pins() {
+  [Bytes.hex("3080"), Bytes.hex("30810100"), Bytes.hex("300200")].each(|b| {
+    rejected = {
+      _ = only(b, 48)
+      False
+    } escape { TransportError(..) -> True }
+    assert rejected
+  })
+  interval = Bytes.hex("170d3233303130313030303030305a170d3234303130313030303030305a")
+  validity(interval, Instant.parse("2023-04-01T00:00:00Z"))
+  expired = {
+    validity(interval, Instant.parse("2025-01-01T00:00:00Z"))
+    False
+  } escape { TransportError(..) -> True }
+  assert expired
+}

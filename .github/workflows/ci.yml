@@ -1,0 +1,125 @@
+name: PgClient
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Nyanziba/emela-selfhost
+          ref: 79d3959af8c29d3da224040ac8b68a2064d335d6
+          path: target/selfhost
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: emela-lang/setup-emela@98b35a606efe083f352e5581b74323b98a192cd1
+        with:
+          version: 0.30.0
+      - name: Install Wasmtime and wasm-tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.0/wasmtime-v52.0.0-x86_64-linux.tar.xz -o wasmtime.tar.xz
+          curl -fsSL --retry 3 https://github.com/bytecodealliance/wasm-tools/releases/download/v1.264.0/wasm-tools-1.264.0-x86_64-linux.tar.gz -o tools.tar.gz
+          echo '40b9eea23f28010d0de957433dd90bb55e00f985a130b96eb4c4255c8328dab7  wasmtime.tar.xz' | sha256sum -c -
+          echo 'cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1  tools.tar.gz' | sha256sum -c -
+          tar -xf wasmtime.tar.xz
+          tar -xf tools.tar.gz
+          echo "$PWD/wasmtime-v52.0.0-x86_64-linux" >> "$GITHUB_PATH"
+          echo "$PWD/wasm-tools-1.264.0-x86_64-linux" >> "$GITHUB_PATH"
+      - name: Check all Pomes and test the three targets
+        run: |
+          set -euo pipefail
+          for p in . native host integration integration/native; do
+            (cd "$p" && emela pome install && emela fmt --check && emela check)
+          done
+          git diff --exit-code -- '*Pome.lock'
+          for t in js native wasm; do emela test --target "$t"; done
+          for t in js native; do emela test --target "$t" native; done
+      - name: Test PostgreSQL, pinned TLS and the existing transports
+        run: ./integration/check
+      - name: Build the selfhost linker and the direct WASI program
+        run: |
+          set -euo pipefail
+          (cd target/selfhost && node seed/emelac.mjs build tools/wasi_tcp --lib lib --target native -o ../wasi-tcp)
+          emela build --target native --out-dir target/ca-native integration/native/src/ca.emel
+          emela build --target wasm --out-dir target/real-wasi integration/src/direct.emel
+          wasm-tools print target/real-wasi/main.wasm -o target/direct.wat
+          target/wasi-tcp target/direct.wat target/linked.wat
+          wasm-tools parse target/linked.wat -o target/real-wasi/pg.wasm
+          wasm-tools validate --features all target/real-wasi/pg.wasm
+          wasm-tools component wit target/real-wasi/pg.wasm > target/world.wit
+          grep 'import wasi:sockets/tcp@' target/world.wit
+      - name: Direct WASI and Native with RSA root, ECDSA intermediate and ECDSA leaf
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          db=
+          cleanup() {
+            if [[ -n $db ]]; then docker rm -fv "$db" >/dev/null || true; fi
+            rm -rf -- "$tmp"
+          }
+          trap cleanup EXIT
+          openssl_bin=openssl
+          mkdir "$tmp/ca"
+          o=$openssl_bin
+          "$o" req -x509 -nodes -newkey rsa:2048 -days 1 -sha256 -keyout "$tmp/root.key" -out "$tmp/ca/root.pem" -subj '/CN=Test Root' -addext basicConstraints=critical,CA:TRUE,pathlen:1 -addext keyUsage=critical,keyCertSign 2>"$tmp/openssl.log"
+          "$o" req -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout "$tmp/issuer.key" -out "$tmp/issuer.csr" -subj '/CN=Test Issuer' 2>>"$tmp/openssl.log"
+          printf '%s\n' 'basicConstraints=critical,CA:TRUE,pathlen:0' 'keyUsage=critical,keyCertSign' > "$tmp/ext"
+          "$o" x509 -req -in "$tmp/issuer.csr" -CA "$tmp/ca/root.pem" -CAkey "$tmp/root.key" -days 1 -sha256 -extfile "$tmp/ext" -out "$tmp/issuer.pem"
+          "$o" req -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout "$tmp/server.key" -out "$tmp/leaf.csr" -subj '/CN=localhost' 2>>"$tmp/openssl.log"
+          printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' 'extendedKeyUsage=serverAuth' 'subjectAltName=DNS:localhost' > "$tmp/ext"
+          "$o" x509 -req -in "$tmp/leaf.csr" -CA "$tmp/issuer.pem" -CAkey "$tmp/issuer.key" -days 1 -sha256 -extfile "$tmp/ext" -out "$tmp/leaf.pem"
+          "$o" verify -CAfile "$tmp/ca/root.pem" -untrusted "$tmp/issuer.pem" -verify_hostname localhost "$tmp/leaf.pem"
+          cat "$tmp/leaf.pem" "$tmp/issuer.pem" > "$tmp/server.crt"
+          export PGPASSWORD
+          PGPASSWORD=$("$openssl_bin" rand -hex 24)
+          db=$(POSTGRES_PASSWORD="$PGPASSWORD" docker create --rm -e POSTGRES_USER=pgcheck -e POSTGRES_PASSWORD \
+            -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
+            --tmpfs /var/lib/postgresql/data -p 127.0.0.1::5432 \
+            --entrypoint sh postgres:17-alpine -ec '
+              chown postgres:postgres /tmp/server.crt /tmp/server.key
+              chmod 600 /tmp/server.key
+              exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key
+            ')
+          docker cp "$tmp/server.key" "$db:/tmp/server.key"
+          docker cp "$tmp/server.crt" "$db:/tmp/server.crt"
+          docker start "$db" >/dev/null
+          port=$(docker port "$db" 5432/tcp | head -n 1)
+          port=${port##*:}
+          for ((i=0; i<60; i++)); do
+            if docker exec "$db" pg_isready -q -h 127.0.0.1 -U pgcheck; then break; fi
+            sleep 0.5
+          done
+          docker exec "$db" pg_isready -h 127.0.0.1 -U pgcheck || { docker logs "$db"; exit 1; }
+          docker exec "$db" postgres --version
+          export PGHOST=localhost PGPORT="$port"
+          native="target/ca-native/main"
+          wasm="target/real-wasi/pg.wasm"
+          SSL_CERT_FILE="$tmp/ca/root.pem" "$native" || { docker logs "$db" 2>&1|tail -4; exit 1; }
+          wasmtime run -S p3=y -S inherit-network=y -S tcp=y --dir "$tmp/ca" --env SSL_CERT_FILE=root.pem --env PGHOST --env PGPORT --env PGPASSWORD "$wasm" || { docker logs "$db" 2>&1|tail -4; exit 1; }
+          if wasmtime run -S p3=y --dir "$tmp/ca" --env SSL_CERT_FILE=root.pem --env PGPORT --env PGPASSWORD "$wasm" >"$tmp/denied" 2>&1; then
+            echo 'Unexpected connection without WASI network permission'; exit 1
+          fi
+          grep 'WASI .*failed' "$tmp/denied"
+          if PGHOST=wrong.example wasmtime run -S p3=y -S inherit-network=y -S tcp=y --dir "$tmp/ca" --env SSL_CERT_FILE=root.pem --env PGHOST --env PGPORT --env PGPASSWORD "$wasm" >"$tmp/name" 2>&1; then
+            echo 'Unexpected acceptance of wrong hostname'; exit 1
+          fi
+          grep 'wrong server DNS name' "$tmp/name"
+          if (unset SSL_CERT_FILE; "$native") >"$tmp/unknown" 2>&1; then
+            echo 'Unexpected acceptance of untrusted root'; exit 1
+          fi
+          grep 'untrusted certificate chain' "$tmp/unknown"
