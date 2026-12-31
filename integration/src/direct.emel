@@ -1,0 +1,28 @@
+# Direct WASI TCP. Build with the selfhost wasi-tcp linker before running.
+import Std.Process.{Process}
+import Std.Console.{Console}
+import Std.Env.{Env}
+import PgClient.Wasi
+import PgClient
+import Lib
+
+fn main() {
+  with Process() {
+    env <- Env
+    console <- Console
+    host = env.get("PGHOST").or("localhost")
+    ip = env.get("PGHOSTADDR").or("127.0.0.1")
+    port = Int.parse(env.get("PGPORT").or("5432"))
+    Wasi.connect_system(ip, host, port, Lib.credentials(), || {
+      Lib.exercise(True)
+      tls = PgClient.query(
+        "SELECT version, cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+        [],
+      )
+      assert tls.rows == [[Some("TLSv1.3"), Some("TLS_CHACHA20_POLY1305_SHA256")]]
+      large = List.range(0, 20000).map(|_| "猫").join("")
+      assert PgClient.query("SELECT $1::text", [Some(large)]).rows == [[Some(large)]]
+    })
+    console.print_line("OK WASI TCP, TLS 1.3, SCRAM, SQL, transactions and 60000-byte parameter")
+  }
+}

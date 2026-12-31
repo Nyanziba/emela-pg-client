@@ -1,4 +1,4 @@
-# TLS 1.3, X25519/P-256, TLS_CHACHA20_POLY1305_SHA256 and rsa_pss_rsae_sha256.
+# TLS 1.3, X25519/P-256, TLS_CHACHA20_POLY1305_SHA256 and RSA-PSS/ECDSA SHA-256.
 # One complete, server-authenticated handshake. No PSK, retries or 0-RTT.
 import Std.Bytes.{Bytes}
 import Std.Random.{Random, SystemRandom}
@@ -6,6 +6,8 @@ import Transport.{Channel, TransportError}
 import TlsBytes.{byte, at, u16, u24, short, vector, handshake, exact, split, invalid}
 import TlsRecord.{Traffic}
 import Pinned.{Pin}
+import Chain.{Key, Rsa, Ec}
+import Std.Clock.{Clock}
 import KeySchedule
 import Montgomery
 import Secp
@@ -37,7 +39,7 @@ fn hello(host: String, random: Bytes, key: Bytes, p256: Bytes) -> Bytes {
       extension(0, vector(byte(0).append(vector(name)))),
       extension(43, Bytes.hex("020304")),
       extension(10, Bytes.hex("0004001d0017")),
-      extension(13, Bytes.hex("000408040401")),
+      extension(13, Bytes.hex("0006080404030401")),
       extension(51, vector(Bytes.concat([short(29), vector(key), short(23), vector(p256)]))),
     ],
   )
@@ -113,32 +115,28 @@ fn encrypted_extensions(body: Bytes) -> () fails TransportError {
   }
 }
 
-fn certificate(body: Bytes, pin: Pin) -> Bytes fails TransportError {
+fn certificate(body: Bytes) -> List[Bytes] fails TransportError {
   if at(body, 0) != 0 { fail invalid() }
-  entries = exact(body, 1, 3)
-  (leaf, rest) = split(entries, 0, 3)
-  key = Pinned.verify(pin, leaf)
-  # The pin authenticates the leaf directly. Additional certificates confer no trust.
-  loop check(b: rest, count: 1) {
-    (extensions, more) = split(b, 0, 2)
-    if !extensions.is_empty() || count > 8 { fail invalid() }
-    if more.is_empty() {
-      key
-    } else {
-      (cert, next) = split(more, 0, 3)
-      if cert.is_empty() { fail invalid() }
-      check(next, count + 1)
-    }
+  loop parse(rest: exact(body, 1, 3), chain: [], left: 8) {
+    if left == 0 { fail TransportError(message: "TLS: too many certificates") }
+    (der, fields) = split(rest, 0, 3)
+    (extensions, more) = split(fields, 0, 2)
+    if der.is_empty() || !extensions.is_empty() { fail invalid() }
+    if more.is_empty() { [der, ..chain].reverse() } else { parse(more, [der, ..chain], left - 1) }
   }
 }
 
-fn verify(body: Bytes, modulus: Bytes, transcript: Bytes) -> () fails TransportError {
-  if u16(body, 0) != 0x0804 { fail TransportError(message: "TLS: unsupported signature scheme") }
+fn verify(body: Bytes, key: Key, transcript: Bytes) -> () fails TransportError {
+  scheme = u16(body, 0)
   signature = exact(body, 2, 2)
   prefix = Bytes.from_list(List.range(0, 64).map(|_| 0x20)).or_fail(invalid())
   context = Bytes.encode_utf8("TLS 1.3, server CertificateVerify\u{0}")
   signed = Bytes.concat([prefix, context, Hash.sha256(transcript)])
-  if !Pss.verify(modulus, signed, signature) {
+  valid = key match {
+    Rsa(modulus) -> scheme == 0x0804 && Pss.verify(modulus, signed, signature)
+    Ec(point)    -> scheme == 0x0403 && Secp.verify(point, signed, signature)
+  }
+  if !valid {
     fail TransportError(message: "TLS: invalid CertificateVerify signature")
   }
 }
@@ -167,16 +165,20 @@ fn message(f: Flight, expected: Int) -> (Flight, Bytes) fails TransportError use
   }
 }
 
-fn server_flight(pin: Pin, secret: Bytes, transcript: Bytes) -> Bytes
+fn server_flight[R](
+  authenticate: fn(List[Bytes]) -> Key fails TransportError uses { R },
+  secret: Bytes,
+  transcript: Bytes,
+) -> Bytes
   fails TransportError
-  uses { Channel } {
+  uses { Channel, R } {
   empty = Flight(traffic: TlsRecord.start(secret), pending: Bytes.empty(), transcript:)
   (extensions, ee) = message(empty, 8)
   encrypted_extensions(ee)
   (cert, chain) = message(extensions, 11)
-  modulus = certificate(chain, pin)
+  key = authenticate(certificate(chain))
   (signed, proof) = message(cert, 15)
-  verify(proof, modulus, cert.transcript)
+  verify(proof, key, cert.transcript)
   (done, finished) = message(signed, 20)
   if (
     !done.pending.is_empty()
@@ -191,6 +193,29 @@ fn server_flight(pin: Pin, secret: Bytes, transcript: Bytes) -> Bytes
 pub fn negotiate(host: String, pin: Pin) -> (Traffic, Traffic)
   fails TransportError
   uses { Channel, Io } {
+  exchange(host, |certs| Rsa(Pinned.verify(pin, certs.head().or_fail(invalid()))))
+}
+
+## Validate a pinned leaf or a CA path at the time the certificate arrives.
+pub fn authenticated(host: String, pem: String, ca: Bool) -> (Traffic, Traffic)
+  fails TransportError
+  uses { Channel, Clock, Io } {
+  clock <- Clock
+  exchange(host, |certs| {
+    if ca {
+      Chain.validate(pem, host, clock.now(), certs)
+    } else {
+      Chain.pinned(pem, host, clock.now(), certs.head().or_fail(invalid()))
+    }
+  })
+}
+
+fn exchange[R](
+  host: String,
+  authenticate: fn(List[Bytes]) -> Key fails TransportError uses { R },
+) -> (Traffic, Traffic)
+  fails TransportError
+  uses { Channel, Io, R } {
   raw <- Channel
   (scalar, random) = with SystemRandom { (random_bytes(), random_bytes()) }
   (p256_scalar, p256) = with SystemRandom { p256_pair() }
@@ -209,7 +234,7 @@ pub fn negotiate(host: String, pin: Pin) -> (Traffic, Traffic)
   transcript = client.append(server)
   reader = KeySchedule.traffic(secret, "s hs traffic", transcript)
   writer = KeySchedule.traffic(secret, "c hs traffic", transcript)
-  complete = server_flight(pin, reader, transcript)
+  complete = server_flight(authenticate, reader, transcript)
   finished = handshake(20, KeySchedule.finished(writer, complete))
   (_, packet) = TlsRecord.seal(TlsRecord.start(writer), 22, finished)
   raw.write(packet)

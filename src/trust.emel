@@ -1,0 +1,147 @@
+# Find a system CA file. Only the trusted process configuration may name
+# a relative path. Never search the current directory by default.
+import Std.Env.{Env}
+import Std.FileSystem.{FileSystem, FileNotFound, TestFileSystem, TestFiles}
+import Std.State.{State}
+import Der
+import Transport.{TransportError}
+
+const BEGIN: String = "-----BEGIN CERTIFICATE-----"
+const END: String = "-----END CERTIFICATE-----"
+
+fn invalid() -> TransportError { TransportError(message: "TLS: invalid CA certificate bundle") }
+
+# A system file can contain comments and printable descriptions between PEM
+# blocks. Check framing here. Chain.validate checks X.509 fields, supported
+# algorithms, constraints and validity for each candidate anchor.
+fn block(text: String) -> String fails TransportError {
+  text.split(END) match {
+    [body, _] -> {
+      der = Der.decode(body) escape { TransportError(..) -> fail invalid() }
+      {
+        (_, tail) = Der.take(Der.only(der, 48), 48)
+        (_, bits) = Der.take(tail, 48)
+        _ = Der.aligned(Der.only(bits, 3))
+      } escape { TransportError(..) -> fail invalid() }
+      "#{BEGIN}#{body}#{END}\n"
+    }
+    _ -> fail invalid()
+  }
+}
+
+fn bundle(text: String) -> String fails TransportError {
+  if text.byte_size() > 4194304 { fail invalid() }
+  parts = text.split(BEGIN)
+  if parts.head().or("").contains(END) { fail invalid() }
+  certs = parts.tail()
+  if certs.is_empty() || certs.length() > 2048 { fail invalid() }
+  certs.map(block).join("")
+}
+
+fn load(path: String) -> Option[String] fails TransportError uses { FileSystem } {
+  fs <- FileSystem
+  source = Some(fs.read_text(path)) escape {
+    FileNotFound(..) -> None
+    _                -> fail TransportError(message: "TLS: cannot read CA bundle")
+  }
+  source match {
+    None       -> None
+    Some(text) -> Some(bundle(text))
+  }
+}
+
+## Read a local Unix CA certificate file for Chain.validate. SSL_CERT_FILE
+## overrides the macOS and Linux defaults. An invalid override fails with
+## no fallback. On WASI, pass a path relative to the first preopened directory
+## explicitly via SSL_CERT_FILE. No Apple Keychain policy or Windows store.
+pub fn system() -> String fails TransportError uses { FileSystem, Env } {
+  env <- Env
+  paths = env.get("SSL_CERT_FILE") match {
+    Some(path) -> {
+      if path.trim() == "" || path.contains("\u{0}") {
+        fail TransportError(message: "TLS: invalid SSL_CERT_FILE")
+      }
+      [path]
+    }
+    None -> [
+      "/etc/ssl/certs/ca-certificates.crt",
+      "/etc/pki/tls/certs/ca-bundle.crt",
+      "/etc/ssl/ca-bundle.pem",
+      "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+      "/etc/ssl/cert.pem",
+    ]
+  }
+  loop read(rest: paths) {
+    rest match {
+      [] -> fail TransportError(message: "TLS: CA bundle not found, set SSL_CERT_FILE")
+      [path, ..more] -> load(path) match {
+        Some(roots) -> roots
+        None        -> read(more)
+      }
+    }
+  }
+}
+
+dyn handler Configured(path: Option[String]) -> Env {
+  provide {
+    fn get(name) { if name == "SSL_CERT_FILE" { path } else { None } }
+  }
+}
+
+# Public test certificate, used only for PEM loading, independent of the clock.
+fn fixture() -> String {
+  [
+    BEGIN,
+    "MIIBhDCCASugAwIBAgIUANzFHFtHAeh2T41EVSC0BIVPHR8wCgYIKoZIzj0EAwIw",
+    "GDEWMBQGA1UEAwwNdHJ1c3QgZml4dHVyZTAeFw0yNjEyMzExODQ5MzJaFw0yNzAx",
+    "MDExODQ5MzJaMBgxFjAUBgNVBAMMDXRydXN0IGZpeHR1cmUwWTATBgcqhkjOPQIB",
+    "BggqhkjOPQMBBwNCAATzpRdNCRV8A9k+ISxorvfjVzWPSWq9ocSl/A5DOwA2k2Is",
+    "tk6oDlo4aV5fIeTG/1E87LxQ1Ej7xdL7TCzkey7oo1MwUTAdBgNVHQ4EFgQUDJiT",
+    "diNX+KRIS6sLP+0ffm4RrxEwHwYDVR0jBBgwFoAUDJiTdiNX+KRIS6sLP+0ffm4R",
+    "rxEwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiATFO6Fv7HYBrob",
+    "oeG9u/G02oqjOBGj8S8q/6+YNdWhWwIgEj6QGsklA6vlukFmY+AhMbMJfLWraCrl",
+    "7FwqkiO/qlQ=",
+    END,
+    "",
+  ].join("\n")
+}
+
+fn read_test(path: Option[String], files: List[(String, String)]) -> String fails TransportError {
+  with State(TestFiles(files:, directories: [])), TestFileSystem, Configured(path:) { system() }
+}
+
+@test
+fn defaults_and_explicit_preopen() {
+  cert = fixture()
+  installed = ("/etc/ssl/cert.pem", "certificate description\n#{cert}")
+  assert read_test(None, [installed]) == cert
+  assert read_test(None, [("/etc/ssl/certs/ca-certificates.crt", cert)]) == cert
+  duo = "#{cert}# another certificate\n#{cert}"
+  assert read_test(Some("roots.pem"), [installed, ("roots.pem", duo)]) == "#{cert}#{cert}"
+}
+
+@test
+fn explicit_file_never_falls_back() {
+  cert = fixture()
+  installed = ("/etc/ssl/cert.pem", cert)
+  ["", "missing", "bad", "incomplete", "empty", "bad\u{0}ignored"].each(|path| {
+    rejected = {
+      _ = read_test(
+        Some(path),
+        [
+          installed,
+          ("bad", "#{BEGIN}\n!\n#{END}\n"),
+          ("incomplete", "#{cert}#{BEGIN}"),
+          ("empty", ""),
+        ],
+      )
+      False
+    } escape { TransportError(..) -> True }
+    assert rejected
+  })
+  ignored = {
+    _ = read_test(None, [("cert.pem", cert), ("ca-certificates.crt", cert)])
+    False
+  } escape { TransportError(..) -> True }
+  assert ignored
+}

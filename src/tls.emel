@@ -7,7 +7,7 @@ import Transport.{Channel, TransportError}
 import TlsBytes.{at, u24, split, exact, invalid}
 import TlsRecord.{Traffic}
 import TlsHandshake
-import Pinned
+import Chain
 
 type Stream(writer: Traffic, reader: Traffic, pending: Bytes, tickets: Bytes)
 
@@ -136,16 +136,38 @@ fn request_tls(raw: use Channel) -> () fails TransportError {
 }
 
 ## Request PostgreSQL TLS on a fresh Channel and expose the protected stream only
-## after server authentication. One pinned RSA leaf, exact DNS SAN, TLS 1.3 only.
+## after server authentication. One pinned RSA or P-256 leaf, exact DNS SAN, TLS 1.3 only.
 ## The outer scope owns the underlying socket. Do not reuse it after this call.
 pub fn upgrade[A, E, R](host: String, pem: String, body: fn() -> A fails E uses { Channel, R }) -> A
   fails TransportError | E
   uses { Channel, Clock, Io, R } {
+  start(host, pem, False, body)
+}
+
+## Verify a leaf-first server chain against an independently provided PEM CA bundle.
+pub fn upgrade_ca[A, E, R](
+  host: String,
+  roots: String,
+  body: fn() -> A fails E uses { Channel, R },
+) -> A
+  fails TransportError | E
+  uses { Channel, Clock, Io, R } {
+  if roots.trim() == "" { fail TransportError(message: "TLS: no CA roots configured") }
+  start(host, roots, True, body)
+}
+
+fn start[A, E, R](
+  host: String,
+  pem: String,
+  ca: Bool,
+  body: fn() -> A fails E uses { Channel, R },
+) -> A
+  fails TransportError | E
+  uses { Channel, Clock, Io, R } {
   raw <- Channel
-  clock <- Clock
-  pin = Pinned.parse(pem, host, clock.now())
+  Chain.check_host(host)
   request_tls(raw)
-  (writer, reader) = TlsHandshake.negotiate(host, pin)
+  (writer, reader) = TlsHandshake.authenticated(host, pem, ca)
   stream = Stream(writer:, reader:, pending: Bytes.empty(), tickets: Bytes.empty())
   with Secure(stream) { body() }
 }

@@ -1,0 +1,153 @@
+# Blocking IPv4 client for the selfhost wasi-tcp v1 component adapter.
+# The adapter owns 16 bytes of return scratch, the endpoint at byte 16, and
+# a 4096-byte transfer buffer at byte 32. No pointer into Emela's heap escapes.
+import Std.Bytes.{Bytes}
+import Transport.{Channel, TransportError}
+
+# Reserved relocation stub. Unlinked commands fail closed. The reserved value
+# prevents inlining so the linker can check the complete signature and body.
+fn invoke(op: Int, a: Int, b: Int) -> Int {
+  if op == 1413697585 { invoke(a, b, -1) } else { panic("wasi-tcp requires the selfhost linker") }
+}
+
+type Connection(socket: Int, input: Int, output: Int)
+
+fn byte(offset: Int) -> Int { invoke(16, offset, 0) }
+fn word(offset: Int) -> Int { invoke(15, offset, 0) }
+fn put(offset: Int, value: Int) -> () {
+  if invoke(17, offset, value) != 0 { panic("invalid TCP adapter offset") }
+}
+
+fn release_handle(op: Int, handle: Int) -> () {
+  if invoke(op, handle, 0) != 0 { panic("invalid TCP adapter resource") }
+}
+
+fn address(ip: String) -> List[Int] fails TransportError {
+  invalid = TransportError(message: "WASI TCP requires an IPv4 address")
+  parts = ip.split(".")
+  if parts.length() != 4 { fail invalid }
+  parts.map(|s| {
+    n = Int.parse(s) escape { ParseError(..) -> fail invalid }
+    if n < 0 || n > 255 || Int.to_string(n) != s { fail invalid }
+    n
+  })
+}
+
+fn begin(socket: Int) -> () fails TransportError {
+  network = invoke(1, 0, 0)
+  result = invoke(3, socket, network)
+  release_handle(9, network)
+  if result != 0 { fail TransportError(message: "WASI start-connect failed (#{byte(1)})") }
+}
+
+fn finish(socket: Int) -> Connection fails TransportError {
+  pollable = invoke(4, socket, 0)
+  loop wait() {
+    if invoke(5, pollable, 0) != 0 { panic("invalid TCP pollable") }
+    if invoke(6, socket, 0) == 0 {
+      conn = Connection(socket:, input: word(4), output: word(8))
+      release_handle(11, pollable)
+      conn
+    } else if byte(4) == 8 {
+      # would-block: poll again, including after a spurious wakeup.
+      wait()
+    } else {
+      code = byte(4)
+      release_handle(11, pollable)
+      fail TransportError(message: "WASI finish-connect failed (#{code})")
+    }
+  }
+}
+
+fn dial(ip: String, port: Int) -> Connection fails TransportError {
+  octets = address(ip)
+  if port <= 0 || port > 65535 { fail TransportError(message: "invalid TCP port") }
+  if invoke(0, 0, 0) != 1 { fail TransportError(message: "missing selfhost wasi-tcp v1 linkage") }
+  List.range(0, 4).each(|i| put(16 + i, octets.get(i).or(0)))
+  put(20, port % 256)
+  put(21, port / 256)
+  if invoke(2, 0, 0) != 0 { fail TransportError(message: "WASI create-tcp-socket failed") }
+  socket = word(4)
+  {
+    begin(socket)
+    finish(socket)
+  } escape {
+    TransportError(message:) -> {
+      release_handle(10, socket)
+      fail TransportError(message:)
+    }
+  }
+}
+
+fn stream_error() -> TransportError {
+  if byte(4) == 0 {
+    release_handle(14, word(8))
+    TransportError(message: "WASI TCP stream error")
+  } else {
+    TransportError(message: "WASI TCP peer closed")
+  }
+}
+
+fn send(output: Int, data: Bytes) -> () fails TransportError {
+  loop write(offset: 0) {
+    if offset < data.size() {
+      n = Int.min(4096, data.size() - offset)
+      List.range(0, n).each(|i| put(32 + i, data.get(offset + i).or(0)))
+      if invoke(8, output, n) != 0 { fail stream_error() }
+      write(offset + n)
+    }
+  }
+}
+
+fn receive(input: Int, n: Int) -> Bytes fails TransportError {
+  if n < 0 || n > 16777216 { fail TransportError(message: "invalid WASI read size") }
+  loop read(left: n, parts: []) {
+    if left == 0 {
+      Bytes.concat(parts.reverse())
+    } else {
+      size = Int.min(left, 4096)
+      if invoke(7, input, size) != 0 { fail stream_error() }
+      count = word(8)
+      if count <= 0 || count > size || word(4) != 32 {
+        fail TransportError(message: "invalid WASI stream read")
+      }
+      part = Bytes.from_list(List.range(0, count).map(|i| byte(32 + i))).or_fail(
+        TransportError(message: "invalid WASI byte"),
+      )
+      read(left - count, [part, ..parts])
+    }
+  }
+}
+
+dyn handler Socket(c: Connection) -> Channel {
+  provide {
+    release {
+      release_handle(12, c.input)
+      release_handle(13, c.output)
+      release_handle(10, c.socket)
+    }
+    fn read_exact(n) { receive(c.input, n) }
+    fn write(data) { send(c.output, data) }
+  }
+}
+
+## Open one direct blocking IPv4 connection. The Wasmtime host must grant
+## network access. The caller supplies a DNS name independently for TLS.
+pub fn connect[A, E, R](ip: String, port: Int, body: fn() -> A fails E uses { Channel, R }) -> A
+  fails TransportError | E
+  uses { Io, R } {
+  conn = dial(ip, port)
+  with Socket(c: conn) { body() }
+}
+
+@test
+fn canonical_ipv4_only() {
+  assert address("127.0.0.1") == [127, 0, 0, 1]
+  ["127.1", "localhost", "1.2.3.256", "1.2.3.-1", "1.2.03.4"].each(|ip| {
+    denied = {
+      _ = address(ip)
+      False
+    } escape { TransportError(..) -> True }
+    assert denied
+  })
+}

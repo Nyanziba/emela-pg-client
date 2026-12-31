@@ -3,6 +3,7 @@
 # selection. Compilers and VMs need not preserve constant-time behavior.
 import Std.Array.{Array}
 import Std.Bytes.{Bytes}
+import Hash
 
 ## The uncompressed 65-byte SEC 1 public key. The scalar must be a big-endian
 ## 32-byte integer in [1, n-1], where n is the order of P-256.
@@ -25,6 +26,15 @@ const GENERATOR: Bytes = Bytes.concat(
   ],
 )
 const ORDER: Bytes = Bytes.hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+# ECDSA arithmetic modulo the group order n. N_R_SQUARED is R^2 mod n
+# for R = 2^264. The fixed exponent n - 2 is for Fermat inversion.
+const N: Array[Int64] = unpack(ORDER)
+const N_R_SQUARED: Array[Int64] = unpack(
+  Bytes.hex("2d955aba561fc164b2392b6bec5961906ab8c68a2abb372e0f80d88a9a9fedcf"),
+)
+const N_EXPONENT: Bytes = Bytes.hex(
+  "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f",
+)
 const PRIME: Bytes = Bytes.hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
 const CURVE_B: Bytes = Bytes.hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b")
 const INVERSE_EXPONENT: Bytes = Bytes.hex(
@@ -54,7 +64,10 @@ fn unpack(bytes: Bytes) -> Array[Int64] {
 }
 
 fn encode(x: Array[Int64]) -> Bytes {
-  raw = mul(x, UNIT)
+  pack(mul(x, UNIT))
+}
+
+fn pack(raw: Array[Int64]) -> Bytes {
   octets = List.range(0, 32).map(|i| {
     j = 31 - i
     limb = raw.get(j / 3).or(0)
@@ -92,15 +105,15 @@ fn select(mask: Int64, x: Array[Int64], y: Array[Int64]) -> Array[Int64] {
   }
 }
 
-# One conditional subtraction suffices for 0 <= x < 2p.
-fn reduce(x: Array[Int64]) -> Array[Int64] {
-  (difference, borrow) = combine(x, P, -1)
+# One conditional subtraction suffices for 0 <= x < 2 * modulus.
+fn reduce(x: Array[Int64], modulus: Array[Int64]) -> Array[Int64] {
+  (difference, borrow) = combine(x, modulus, -1)
   select(borrow, difference, x)
 }
 
 fn add(x: Array[Int64], y: Array[Int64]) -> Array[Int64] {
   (sum, _) = combine(x, y, 1)
-  reduce(sum)
+  reduce(sum, P)
 }
 
 fn sub(x: Array[Int64], y: Array[Int64]) -> Array[Int64] {
@@ -114,29 +127,47 @@ fn triple(x: Array[Int64]) -> Array[Int64] {
 }
 
 # One word of Montgomery multiplication, base w = 2^24.
-# p = -1 mod w, so m is just the low word of t + digit*y. Each round
-# computes (t + digit*y + m*p) / w, which stays below 2p. The two products,
-# limb and carry in v sum to less than 2^49.
-fn montgomery_step(t: Array[Int64], digit: Int64, y: Array[Int64]) -> Array[Int64] {
+# factor is -1/modulus modulo w. The two products, limb and carry fit
+# below 2^49, and each round keeps the accumulator below 2 * modulus.
+fn montgomery_step(
+  t: Array[Int64],
+  digit: Int64,
+  y: Array[Int64],
+  modulus: Array[Int64],
+  factor: Int64,
+) -> Array[Int64] {
   low = t.get(0).or(0) + digit * y.get(0).or(0)
-  m = Int64.bit_and(low, MASK)
-  carry0 = Int64.shift_right(low + m * MASK, 24)
+  m = Int64.bit_and(Int64.bit_and(low, MASK) * factor, MASK)
+  carry0 = Int64.shift_right(low + m * modulus.get(0).or(0), 24)
   loop next(i: 1, carry: carry0, out: t) {
     if i == WIDTH {
       out.set(WIDTH - 1, carry)
     } else {
-      v = out.get(i).or(0) + digit * y.get(i).or(0) + m * P.get(i).or(0) + carry
+      v = out.get(i).or(0) + digit * y.get(i).or(0) + m * modulus.get(i).or(0) + carry
       next(i + 1, Int64.shift_right(v, 24), out.set(i - 1, Int64.bit_and(v, MASK)))
     }
   }
 }
 
 fn mul(x: Array[Int64], y: Array[Int64]) -> Array[Int64] {
+  montgomery(x, y, P, 1)
+}
+
+fn order_mul(x: Array[Int64], y: Array[Int64]) -> Array[Int64] {
+  montgomery(x, y, N, 0xbc4f)
+}
+
+fn montgomery(
+  x: Array[Int64],
+  y: Array[Int64],
+  modulus: Array[Int64],
+  factor: Int64,
+) -> Array[Int64] {
   loop next(i: 0, t: ZERO) {
     if i == WIDTH {
-      reduce(t)
+      reduce(t, modulus)
     } else {
-      next(i + 1, montgomery_step(t, x.get(i).or(0), y))
+      next(i + 1, montgomery_step(t, x.get(i).or(0), y, modulus, factor))
     }
   }
 }
@@ -145,14 +176,19 @@ fn bit(bytes: Bytes, i: Int) -> Int {
   Int.bit_and(Int.shift_right(bytes.get(i / 8).or(0), 7 - i % 8), 1)
 }
 
-fn inverse(z: Array[Int64]) -> Array[Int64] {
-  # Fermat inversion. The exponent p - 2 is public and fixed.
-  loop next(i: 0, acc: ONE) {
+fn inverse(
+  z: Array[Int64],
+  exponent: Bytes,
+  one: Array[Int64],
+  product: fn(Array[Int64], Array[Int64]) -> Array[Int64],
+) -> Array[Int64] {
+  # Fermat inversion. The exponent is public and fixed by the modulus.
+  loop next(i: 0, acc: one) {
     if i == 256 {
       acc
     } else {
-      square = mul(acc, acc)
-      next(i + 1, if bit(INVERSE_EXPONENT, i) == 1 { mul(square, z) } else { square })
+      square = product(acc, acc)
+      next(i + 1, if bit(exponent, i) == 1 { product(square, z) } else { square })
     }
   }
 }
@@ -208,13 +244,13 @@ fn valid_scalar(scalar: Bytes) -> Bool {
     False
   } else {
     k = unpack(scalar)
-    (_, below_order) = combine(k, unpack(ORDER), -1)
+    (_, below_order) = combine(k, N, -1)
     Int64.bit_and(below_order, k.fold(from: 0, f: Int64.bit_or)) != 0
   }
 }
 
-fn agreement(scalar: Bytes, point: Bytes) -> Option[Affine] {
-  if !valid_scalar(scalar) || point.size() != 65 || point.get(0) != Some(4) {
+fn decode(point: Bytes) -> Option[Projective] {
+  if point.size() != 65 || point.get(0) != Some(4) {
     None
   } else {
     raw_x = unpack(point.slice(1, 33))
@@ -231,14 +267,103 @@ fn agreement(scalar: Bytes, point: Bytes) -> Option[Affine] {
       if mul(y, y) != rhs {
         None
       } else {
-        result = multiply(scalar, Projective(x:, y:, z: ONE))
-        if result.z.fold(from: 0, f: Int64.bit_or) == 0 {
-          None
-        } else {
-          iz = inverse(result.z)
-          Some(Affine(x: mul(result.x, iz), y: mul(result.y, iz)))
-        }
+        Some(Projective(x:, y:, z: ONE))
       }
+    }
+  }
+}
+
+## An uncompressed SEC 1 encoding of a finite point on P-256.
+pub fn valid_point(point: Bytes) -> Bool {
+  decode(point) match {
+    Some(_) -> True
+    None    -> False
+  }
+}
+
+fn affine(result: Projective) -> Option[Affine] {
+  if result.z.fold(from: 0, f: Int64.bit_or) == 0 {
+    None
+  } else {
+    iz = inverse(result.z, INVERSE_EXPONENT, ONE, mul)
+    Some(Affine(x: mul(result.x, iz), y: mul(result.y, iz)))
+  }
+}
+
+fn agreement(scalar: Bytes, point: Bytes) -> Option[Affine] {
+  if !valid_scalar(scalar) {
+    None
+  } else {
+    decode(point) match {
+      Some(q) -> affine(multiply(scalar, q))
+      None    -> None
+    }
+  }
+}
+
+# DER ECDSA-Sig-Value (RFC 3279 section 2.2.3). Both INTEGERs are positive
+# and minimally encoded. For P-256 every DER length fits in one octet.
+error InvalidSignature
+
+fn positive(b: Bytes) -> Bytes fails InvalidSignature {
+  first = b.get(0).or_fail(InvalidSignature)
+  if first >= 128 { fail InvalidSignature }
+  if first == 0 {
+    if b.get(1).or(0) < 128 { fail InvalidSignature }
+    b.slice(1, b.size())
+  } else {
+    b
+  }
+}
+
+fn integer(b: Bytes, offset: Int) -> (Array[Int64], Int) fails InvalidSignature {
+  if b.get(offset) != Some(2) { fail InvalidSignature }
+  length = b.get(offset + 1).or(0)
+  start = offset + 2
+  end = start + length
+  if length < 1 || length > 33 || end > b.size() { fail InvalidSignature }
+  number = positive(b.slice(start, end))
+  if number.size() > 32 { fail InvalidSignature }
+  padded = pack(ZERO).slice(0, 32 - number.size()).append(number)
+  if !valid_scalar(padded) { fail InvalidSignature }
+  (unpack(padded), end)
+}
+
+fn signature_pair(der: Bytes) -> (Array[Int64], Array[Int64]) fails InvalidSignature {
+  if (
+    der.size() < 8
+      || der.size() > 72
+      || der.get(0) != Some(48)
+      || der.get(1) != Some(der.size() - 2)
+  ) {
+    fail InvalidSignature
+  }
+  (r, position) = integer(der, 2)
+  (s, end) = integer(der, position)
+  if end != der.size() { fail InvalidSignature }
+  (r, s)
+}
+
+# FIPS 186-5 section 6.4.2. Products of a regular integer with w in
+# Montgomery form give regular integers u and v for scalar multiplication.
+fn check_signature(q: Projective, digest: Bytes, der: Bytes) -> Bool fails InvalidSignature {
+  (r, s) = signature_pair(der)
+  generator = decode(GENERATOR).or_fail(InvalidSignature)
+  w = inverse(order_mul(s, N_R_SQUARED), N_EXPONENT, order_mul(UNIT, N_R_SQUARED), order_mul)
+  u = pack(order_mul(reduce(unpack(digest), N), w))
+  v = pack(order_mul(r, w))
+  result = point_add(multiply(u, generator), multiply(v, q))
+  point = affine(result).or_fail(InvalidSignature)
+  reduce(mul(point.x, UNIT), N) == r
+}
+
+## Verify an ECDSA P-256 signature over the original message with SHA-256.
+## Supply an uncompressed SEC 1 public key and the DER-encoded signature.
+pub fn verify(point: Bytes, message: Bytes, signature: Bytes) -> Bool {
+  decode(point) match {
+    None -> False
+    Some(q) -> check_signature(q, Hash.sha256(message), signature) escape {
+      InvalidSignature -> False
     }
   }
 }
@@ -306,4 +431,52 @@ fn coordinate_must_be_canonical() {
   zero = Bytes.hex("0000000000000000000000000000000000000000000000000000000000000000")
   assert shared(k, Bytes.concat([Bytes.hex("04"), zero, y])) == Some(zero)
   assert shared(k, Bytes.concat([Bytes.hex("04"), PRIME, y])) == None
+}
+
+@test
+fn rfc6979_p256_sha256_sample() {
+  point = Bytes.concat(
+    [
+      Bytes.hex("04"),
+      Bytes.hex("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6"),
+      Bytes.hex("7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"),
+    ],
+  )
+  signature = Bytes.concat(
+    [
+      Bytes.hex("3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"),
+      Bytes.hex("022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"),
+    ],
+  )
+  message = Bytes.encode_utf8("sample")
+  assert valid_point(point)
+  assert verify(point, message, signature)
+  assert !verify(point, Bytes.encode_utf8("test"), signature)
+  assert !verify(GENERATOR, message, signature)
+  assert !verify(Bytes.hex("00"), message, signature)
+  assert !verify(point, message, signature.append(Bytes.hex("00")))
+}
+
+@test
+fn der_integer_bounds() {
+  one = Bytes.hex("020101")
+  [
+    Bytes.hex("020100"),
+    Bytes.hex("0200"),
+    Bytes.hex("020180"),
+    Bytes.hex("02020001"),
+    Bytes.hex("022100").append(ORDER),
+    Bytes.hex("022101").append(ORDER),
+  ].each(|bad| {
+    pair = Bytes.from_list([48, bad.size() + one.size()]).or(Bytes.empty())
+    assert !verify(GENERATOR, Bytes.empty(), Bytes.concat([pair, bad, one]))
+    assert !verify(GENERATOR, Bytes.empty(), Bytes.concat([pair, one, bad]))
+  })
+  (r, s) = signature_pair(Bytes.hex("300702010102020080"))
+  assert r == UNIT && s == UNIT.set(0, 128)
+  invalid = {
+    _ = signature_pair(Bytes.hex("300702010102010100"))
+    False
+  } escape { InvalidSignature -> True }
+  assert invalid
 }

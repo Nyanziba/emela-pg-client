@@ -7,6 +7,28 @@ import Hash
 ## RSA-PSS, SHA-256, MGF1-SHA-256 and a 32-byte salt. Exponent 65537.
 ## The unsigned big-endian modulus must have exactly 2048, 3072 or 4096 bits.
 pub fn verify(modulus: Bytes, message: Bytes, signature: Bytes) -> Bool {
+  if valid_inputs(modulus, signature) {
+    matches_pss(recover(modulus, signature), message)
+  } else {
+    False
+  }
+}
+
+## RFC 8017 sections 8.2 and 9.2, sha256WithRSAEncryption for X.509 signatures.
+## Require the full DER DigestInfo, including NULL parameters, and exact padding.
+pub fn verify_pkcs1(modulus: Bytes, message: Bytes, signature: Bytes) -> Bool {
+  if !valid_inputs(modulus, signature) {
+    False
+  } else {
+    info = Bytes.hex("3031300d060960864801650304020105000420").append(Hash.sha256(message))
+    n = modulus.size() - 3 - info.size()
+    pad = Bytes.from_list(List.range(0, n).map(|_| 255)).or(Bytes.empty())
+    expected = Bytes.concat([Bytes.hex("0001"), pad, Bytes.hex("00"), info])
+    Hash.constant_time_equal(recover(modulus, signature), expected)
+  }
+}
+
+fn valid_inputs(modulus: Bytes, signature: Bytes) -> Bool {
   size = modulus.size()
   if size != 256 && size != 384 && size != 512 {
     False
@@ -14,10 +36,8 @@ pub fn verify(modulus: Bytes, message: Bytes, signature: Bytes) -> Bool {
     signature.size() != size || modulus.get(0).or(0) < 128 || modulus.get(size - 1).or(0) % 2 == 0
   ) {
     False
-  } else if signature.to_list() >= modulus.to_list() {
-    False
   } else {
-    matches_pss(recover(modulus, signature), message)
+    signature.to_list() < modulus.to_list()
   }
 }
 

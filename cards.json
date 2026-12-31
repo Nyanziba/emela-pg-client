@@ -1,4 +1,8 @@
 {
+  "PgClient.Wasi.connect_system": {
+    "tags": ["WASI", "Wasm", "直接接続", "TCP", "TLS", "証明書", "CA"],
+    "note": "selfhost の wasi-tcp でリンクしたコマンド用。接続先 IPv4 と DNS 名を分け、事前公開した CA ファイルを SSL_CERT_FILE で指定する。"
+  },
   "PgClient.connect": {
     "tags": ["接続", "PostgreSQL", "TLS", "SSL", "証明書", "SCRAM"],
     "note": "ホスト名と証明書を検証し、SCRAM-SHA-256 認証後に本体を実行する。JS の Std.Tcp 用。",
